@@ -95,8 +95,9 @@ private:
   WorldServerAction m_updateAction;
 
   mutable RecursiveMutex m_queueMutex;
-  Map<ConnectionId, List<PacketPtr>> m_incomingPacketQueue;
+  Map<ConnectionId, Deque<PacketPtr>> m_incomingPacketQueue;
   Map<ConnectionId, List<PacketPtr>> m_outgoingPacketQueue;
+  bool const m_boundPacketApplication;
 
   mutable RecursiveMutex m_messageMutex;
   List<Message> m_messages;

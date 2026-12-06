@@ -200,6 +200,7 @@ Maybe<String> UniverseClient::connect(UniverseConnection connection, bool allowA
     m_worldClient->clientState().setNetCompatibilityRules(compatibilityRules);
     m_worldClient->setAsyncLighting(true);
 
+    connection.packetSocket().setBoundedPump(root.configuration()->getPath("performance.multiplayer.connectionBudgets", false).toBool());
     m_connection = std::move(connection);
     m_celestialDatabase = make_shared<CelestialSlaveDatabase>(std::move(success->celestialInformation));
     m_systemWorldClient = make_shared<SystemWorldClient>(m_universeClock, m_celestialDatabase, m_mainPlayer->universeMap());
@@ -320,6 +321,7 @@ void UniverseClient::update(float dt) {
     m_connection->receive();
   }
   try {
+    PerformanceTelemetry::Scope applyTiming("network.client.apply_packets");
     handlePackets(m_connection->pull());
   }
   catch (StarException const& e) {

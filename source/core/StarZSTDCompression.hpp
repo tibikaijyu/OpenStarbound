@@ -32,6 +32,9 @@ public:
   void decompress(ByteArray const& in, ByteArray& out);
   ByteArray decompress(const char* in, size_t inLen);
   ByteArray decompress(ByteArray const& in);
+  // Returns the input bytes consumed. A full output slice may require a
+  // subsequent call, including when all input bytes have been consumed.
+  size_t decompressPartial(const char* in, size_t inLen, ByteArray& out, size_t outputLimit);
 
 private:
   ZSTD_DStream* m_dStream;

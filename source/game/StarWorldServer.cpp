@@ -26,6 +26,7 @@
 #include "StarUniverseServer.hpp"
 #include "StarUniverseServerLuaBindings.hpp"
 #include "StarCelestialLuaBindings.hpp"
+#include "StarPerformanceTelemetry.hpp"
 
 namespace Star {
 
@@ -1089,13 +1090,16 @@ void WorldServer::update(float dt) {
   }
 
   bool sendRemoteUpdates = m_entityUpdateTimer.wrapTick(dt);
+  SendPreparation preparation;
+  auto sharedPreparation = m_shareSendPreparation && m_clientInfo.size() > 1 ? &preparation : nullptr;
   for (auto const& pair : m_clientInfo) {
-    for (auto const& monitoredRegion : pair.second->monitoringRegions(m_entityMap)) {
+    auto monitoredRegions = pair.second->monitoringRegions(m_entityMap);
+    for (auto const& monitoredRegion : monitoredRegions) {
       if (!m_playerActiveRegionPad)
         m_playerActiveRegionPad = jsonToVec2I(m_serverConfig.get("playerActiveRegionPad"));
       signalRegion(monitoredRegion.padded(*m_playerActiveRegionPad));
     }
-    queueUpdatePackets(pair.first, sendRemoteUpdates);
+    queueUpdatePackets(pair.first, sendRemoteUpdates, monitoredRegions, sharedPreparation);
   }
   m_netStateCache.clear();
 
@@ -1796,6 +1800,7 @@ void WorldServer::init(bool firstTime) {
   auto liquidsDatabase = root.liquidsDatabase();
 
   m_serverConfig = assets->json("/worldserver.config");
+  m_shareSendPreparation = root.configuration()->getPath("performance.multiplayer.shareSendPreparation", false).toBool();
   m_fidelityConfig = {};
   m_playerActiveRegionPad = {};
   setFidelity(WorldServerFidelity::Medium);
@@ -2344,7 +2349,14 @@ List<ItemDescriptor> WorldServer::destroyBlock(TileLayer layer, Vec2I const& pos
   return drops;
 }
 
-void WorldServer::queueUpdatePackets(ConnectionId clientId, bool sendRemoteUpdates) {
+void WorldServer::queueUpdatePackets(ConnectionId clientId, bool sendRemoteUpdates, List<RectI> const& monitoredRegions,
+    SendPreparation* preparation) {
+  PerformanceTelemetry::Scope trace("network.world.prepare_updates");
+  constexpr size_t MaxSharedSectors = 64;
+  constexpr size_t MaxSharedRegions = 64;
+  constexpr size_t MaxSharedRegionEntities = 256;
+  constexpr size_t MaxSharedEntitySpawns = 256;
+  constexpr size_t MaxSharedEntityBytes = 2 * 1024 * 1024;
   auto const& clientInfo = m_clientInfo.get(clientId);
   clientInfo->outgoingPackets.append(make_shared<StepUpdatePacket>(m_currentTime));
 
@@ -2376,6 +2388,16 @@ void WorldServer::queueUpdatePackets(ConnectionId clientId, bool sendRemoteUpdat
     if (!m_worldStorage->sectorActive(sector))
       continue;
 
+    if (preparation) {
+      if (auto packet = preparation->sectors.ptr(sector)) {
+        PerformanceTelemetry::Scope traceReuse("network.world.reuse_sector");
+        clientInfo->outgoingPackets.append(*packet);
+        clientInfo->pendingSectors.remove(sector);
+        continue;
+      }
+    }
+
+    PerformanceTelemetry::Scope traceBuild("network.world.prepare_sector");
     auto tileArrayUpdate = make_shared<TileArrayUpdatePacket>();
     auto sectorTiles = m_tileArray->sectorRegion(sector);
     tileArrayUpdate->min = sectorTiles.min();
@@ -2385,7 +2407,9 @@ void WorldServer::queueUpdatePackets(ConnectionId clientId, bool sendRemoteUpdat
         writeNetTile({x, y}, tileArrayUpdate->array(x - sectorTiles.xMin(), y - sectorTiles.yMin()));
     }
 
-    clientInfo->outgoingPackets.append(tileArrayUpdate);
+    if (preparation && preparation->sectors.size() < MaxSharedSectors)
+      preparation->sectors.add(sector, tileArrayUpdate);
+    clientInfo->outgoingPackets.append(std::move(tileArrayUpdate));
     clientInfo->pendingSectors.remove(sector);
   }
 
@@ -2416,10 +2440,24 @@ void WorldServer::queueUpdatePackets(ConnectionId clientId, bool sendRemoteUpdat
   clientInfo->pendingLiquidUpdates.clear();
 
   HashSet<EntityPtr> monitoredEntities;
-  for (auto const& monitoredRegion : clientInfo->monitoringRegions(m_entityMap))
-    monitoredEntities.addAll(m_entityMap->entityQuery(RectF(monitoredRegion)));
+  for (auto const& monitoredRegion : monitoredRegions) {
+    auto key = make_pair(monitoredRegion.min(), monitoredRegion.max());
+    if (preparation) {
+      if (auto entities = preparation->monitoredRegions.ptr(key)) {
+        PerformanceTelemetry::Scope traceReuse("network.world.reuse_interest");
+        monitoredEntities.addAll(*entities);
+        continue;
+      }
+    }
+    auto entities = m_entityMap->entityQuery(RectF(monitoredRegion));
+    monitoredEntities.addAll(entities);
+    if (preparation && entities.size() <= MaxSharedRegionEntities && preparation->monitoredRegions.size() < MaxSharedRegions)
+      preparation->monitoredRegions.add(key, std::move(entities));
+  }
 
   auto entityFactory = Root::singleton().entityFactory();
+  auto netRules = clientInfo->clientState.netCompatibilityRules();
+  auto compatibilityKey = make_pair(netRules.version(), netRules.isAdmin());
   auto outOfMonitoredRegionsEntities = HashSet<EntityId>::from(clientInfo->clientSlavesNetVersion.keys());
   for (auto const& monitoredEntity : monitoredEntities)
     outOfMonitoredRegionsEntities.remove(monitoredEntity->entityId());
@@ -2440,11 +2478,10 @@ void WorldServer::queueUpdatePackets(ConnectionId clientId, bool sendRemoteUpdat
     EntityId entityId = monitoredEntity->entityId();
     ConnectionId connectionId = connectionForEntity(entityId);
     if (connectionId != clientId) {
-      auto netRules = clientInfo->clientState.netCompatibilityRules();
       if (auto version = clientInfo->clientSlavesNetVersion.ptr(entityId)) {
         if (auto updateSetPacket = updateSetPackets.value(connectionId)) {
           auto pair = make_pair(entityId, *version);
-          auto& cache = m_netStateCache[netRules];
+          auto& cache = m_netStateCache[compatibilityKey];
           auto i = cache.find(pair);
           if (i == cache.end())
             i = cache.insert(pair, monitoredEntity->writeNetState(*version, netRules)).first;
@@ -2455,10 +2492,28 @@ void WorldServer::queueUpdatePackets(ConnectionId clientId, bool sendRemoteUpdat
         }
       } else if (!monitoredEntity->masterOnly()) {
         // Client was unaware of this entity until now
+        auto key = make_pair(compatibilityKey, entityId);
+        if (preparation) {
+          if (auto initial = preparation->initialEntities.ptr(key)) {
+            PerformanceTelemetry::Scope traceReuse("network.world.reuse_entity_create");
+            clientInfo->outgoingPackets.append(initial->packet);
+            clientInfo->clientSlavesNetVersion.add(entityId, initial->version);
+            continue;
+          }
+        }
+        PerformanceTelemetry::Scope traceBuild("network.world.prepare_entity_create");
         auto firstUpdate = monitoredEntity->writeNetState(0, netRules);
+        auto storeData = entityFactory->netStoreEntity(monitoredEntity, netRules);
+        auto bytes = sizeof(EntityCreatePacket) + storeData.size() + firstUpdate.first.size();
+        auto packet = make_shared<EntityCreatePacket>(monitoredEntity->entityType(), std::move(storeData),
+            std::move(firstUpdate.first), entityId);
+        if (preparation && preparation->initialEntities.size() < MaxSharedEntitySpawns
+            && bytes <= MaxSharedEntityBytes - preparation->initialEntityBytes) {
+          preparation->initialEntities.add(key, SendPreparation::InitialEntity{packet, firstUpdate.second});
+          preparation->initialEntityBytes += bytes;
+        }
+        clientInfo->outgoingPackets.append(std::move(packet));
         clientInfo->clientSlavesNetVersion.add(entityId, firstUpdate.second);
-        clientInfo->outgoingPackets.append(make_shared<EntityCreatePacket>(monitoredEntity->entityType(),
-              entityFactory->netStoreEntity(monitoredEntity, netRules), std::move(firstUpdate.first), entityId));
       }
     }
   }

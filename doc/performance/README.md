@@ -93,3 +93,18 @@ The December 6, 2026 B02 traversal used a Xeon Gold 6136 restricted to one logic
 | Median of sampled peak private memory | 2,000.8 MiB | 1,996.1 MiB |
 
 The parallel render P99 was lower in three of five pairs. All runs had 2,520 fixed updates and matching traversal checkpoints. Each parallel run committed 74 terrain and 74 liquid jobs. Separate correctness runs matched serial preparation across the world seam, terrain and liquid edits with world transitions, and asset reload. The bounded path query matched the synchronous query under 0, 1, and 3 workers. The default worker count remains 0. The acceptance test on H0 hardware is pending.
+
+### Multiplayer performance settings
+
+The four `performance.multiplayer` options default to `false`. Settings are read when the client connection, server, or world is created.
+
+| Option | Effect |
+| --- | --- |
+| `connectionBudgets` | Gives each TCP, P2P, or local connection a bounded pump and moves server-side encoding to the connection worker. An explicitly configured server worker count takes precedence. |
+| `shareSendPreparation` | Shares immutable preparations within a world tick. Interest and receiver-specific delta baselines are evaluated for each connection. |
+| `boundedWorldStarts` | Uses one background world loader and defers new warp preparations when the tracked load queue reaches its limit. |
+| `prepareSaves` | Prepares tile compression ahead of periodic saves with the shared CPU scheduler. Set `performance.cpu.workers` above 0 to run the preparation. The save uses a completed result only after checking the current serialized tile bytes. |
+
+World storage keeps the previous committed B-tree blocks available for recovery until the next root is published. World files keep their allocated space when closed so later commits can reuse those blocks.
+
+For a loopback A/B run, use copies of the same server world and client saves. Exercise a client remaining on a planet while a second client joins, warps, and reconnects. Set the server fidelity explicitly and confirm fixed updates and receive/send pumps from the capture. Compare server tick cost, debt, render intervals, and network counters over the same observer window. Collect image comparisons in separate runs.

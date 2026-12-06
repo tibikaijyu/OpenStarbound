@@ -79,7 +79,7 @@ public:
   // that client is complete.
   typedef function<void(UniverseConnectionServer*, ConnectionId, List<PacketPtr>)> PacketReceiveCallback;
 
-  UniverseConnectionServer(PacketReceiveCallback packetReceiver, size_t numWorkerThreads = 0);
+  UniverseConnectionServer(PacketReceiveCallback packetReceiver, size_t numWorkerThreads = 0, bool boundedConnections = false);
   ~UniverseConnectionServer();
 
   bool hasConnection(ConnectionId clientId) const;
@@ -99,14 +99,29 @@ public:
   size_t numWorkerThreads() const;
 
 private:
+  struct QueuedPacket {
+    PacketPtr packet;
+    size_t bytes;
+    int64_t enqueuedAt;
+  };
+
   struct Connection {
     Mutex mutex;
+    Mutex sendMutex;
     PacketSocketUPtr packetSocket;
-    List<PacketPtr> sendQueue;
+    List<PacketPtr> legacySendQueue;
+    Deque<QueuedPacket> sendQueue;
     Deque<PacketPtr> receiveQueue;
-    int64_t lastActivityTime;
+    atomic<int64_t> lastActivityTime{0};
+    atomic<bool> open{false};
+    atomic<bool> sendOverflow{false};
+    size_t queuedBytes = 0;
     size_t workerIndex;
   };
+
+  List<PacketPtr> takeSendBatch(Connection& connection);
+  void enqueuePackets(Connection& connection, List<PacketPtr> packets);
+  bool sendQueueTimedOut(Connection const& connection) const;
 
   struct WorkerStats {
     atomic<uint64_t> packetsProcessed{0};
@@ -131,6 +146,7 @@ private:
   };
 
   PacketReceiveCallback const m_packetReceiver;
+  bool const m_boundedConnections;
 
   mutable RecursiveMutex m_connectionsMutex;
   HashMap<ConnectionId, shared_ptr<Connection>> m_connections;

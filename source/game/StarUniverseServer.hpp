@@ -269,6 +269,10 @@ private:
   ClockPtr m_universeClock;
   UniverseSettingsPtr m_universeSettings;
   WorkerPool m_workerPool;
+  WorkerPool m_worldStartPool;
+  bool m_boundedWorldStarts = false;
+  WorkerPool& worldStartPool();
+  bool worldStartCapacityAvailable() const;
 
   int64_t m_storageTriggerDeadline;
   int64_t m_clearBrokenWorldsDeadline;

@@ -150,3 +150,126 @@ TEST(UniverseConnections, All) {
 
   server.removeAllConnections();
 }
+
+TEST(UniverseConnections, BoundedLocalQueueKeepsOtherConnectionsMoving) {
+  UniverseConnectionServer server([](UniverseConnectionServer* owner, ConnectionId id, List<PacketPtr> packets) {
+    owner->sendPackets(id, std::move(packets));
+  }, 1, true);
+
+  auto slow = LocalPacketSocket::openPair();
+  auto fast = LocalPacketSocket::openPair();
+  slow.second->setBoundedPump(true);
+  fast.second->setBoundedPump(true);
+  UniverseConnection observer(std::move(fast.second));
+  server.addConnection(1, UniverseConnection(std::move(slow.first)));
+  server.addConnection(2, UniverseConnection(std::move(fast.first)));
+
+  constexpr unsigned Burst = 1100;
+  List<PacketPtr> burst;
+  for (unsigned i = 0; i < Burst; ++i)
+    burst.append(make_shared<ProtocolRequestPacket>(i));
+  server.sendPackets(1, std::move(burst));
+
+  observer.pushSingle(make_shared<ProtocolRequestPacket>(37));
+  ASSERT_TRUE(observer.sendAll(3000));
+  ASSERT_TRUE(observer.receiveAny(3000));
+  EXPECT_EQ(convert<ProtocolRequestPacket>(observer.pullSingle())->requestProtocolVersion, 37u);
+
+  unsigned count = 0;
+  auto deadline = Timer::withMilliseconds(3000);
+  while (count < Burst && !deadline.timeUp()) {
+    auto packets = slow.second->receivePackets();
+    EXPECT_LE(packets.size(), 128u);
+    for (auto const& packet : packets)
+      EXPECT_EQ(convert<ProtocolRequestPacket>(packet)->requestProtocolVersion, count++);
+    if (packets.empty())
+      Thread::sleep(1);
+  }
+  EXPECT_EQ(count, Burst);
+}
+
+namespace {
+class OrderedP2PFixture : public P2PSocket {
+public:
+  bool isOpen() override { return true; }
+  bool sendMessage(ByteArray const& bytes) override {
+    messages.append(bytes);
+    return true;
+  }
+
+  Maybe<ByteArray> receiveMessage() override {
+    if (messages.empty())
+      return {};
+    return messages.takeFirst();
+  }
+
+private:
+  Deque<ByteArray> messages;
+};
+}
+
+TEST(UniverseConnections, BoundedP2PResumesAtTheNextPacket) {
+  for (bool streamCompression : {false, true}) {
+    auto socket = P2PPacketSocket::open(make_unique<OrderedP2PFixture>());
+    socket->setBoundedPump(true);
+    socket->setCompressionStreamEnabled(streamCompression);
+
+    constexpr unsigned Burst = 425;
+    List<PacketPtr> burst;
+    for (unsigned i = 0; i < Burst; ++i)
+      burst.append(make_shared<ProtocolRequestPacket>(i));
+    auto payload = ByteArray(384 * 1024, 'a');
+    burst.append(make_shared<ClientContextUpdatePacket>(payload));
+    burst.append(make_shared<ProtocolRequestPacket>(Burst));
+    socket->sendPackets(std::move(burst));
+
+    List<PacketPtr> actual;
+    for (unsigned poll = 0; poll < 20 && actual.size() < Burst + 2; ++poll) {
+      socket->writeData();
+      socket->readData();
+      auto next = socket->receivePackets();
+      EXPECT_LE(next.size(), 128u);
+      actual.appendAll(std::move(next));
+    }
+    ASSERT_EQ(actual.size(), Burst + 2);
+    for (unsigned i = 0; i < Burst; ++i)
+      EXPECT_EQ(convert<ProtocolRequestPacket>(actual[i])->requestProtocolVersion, i);
+    EXPECT_EQ(convert<ClientContextUpdatePacket>(actual[Burst])->updateData, payload);
+    EXPECT_EQ(convert<ProtocolRequestPacket>(actual[Burst + 1])->requestProtocolVersion, Burst);
+  }
+}
+
+TEST(UniverseConnections, BoundedTcpExpandsALargePacketAcrossPolls) {
+  for (bool streamCompression : {false, true}) {
+    HostAddressWithPort address(HostAddress::localhost(), streamCompression ? ServerPort + 2 : ServerPort + 1);
+    auto listener = TcpSocket::listen(address);
+    auto connection = TcpSocket::connectTo(address);
+    auto accepted = listener->accept();
+    connection->setNonBlocking(true);
+    accepted->setNonBlocking(true);
+    auto sender = TcpPacketSocket::open(std::move(connection));
+    auto receiver = TcpPacketSocket::open(std::move(accepted));
+    sender->setCompressionStreamEnabled(streamCompression);
+    receiver->setCompressionStreamEnabled(streamCompression);
+    sender->setBoundedPump(true);
+    receiver->setBoundedPump(true);
+
+    ByteArray payload(720 * 1024, 'p');
+    auto large = make_shared<ClientContextUpdatePacket>(payload);
+    large->setCompressionMode(PacketCompressionMode::Disabled);
+    sender->sendPackets({make_shared<ProtocolRequestPacket>(9), large, make_shared<ProtocolRequestPacket>(10)});
+    auto deadline = Timer::withMilliseconds(4000);
+    List<PacketPtr> packets;
+    while (packets.size() < 3 && !deadline.timeUp()) {
+      sender->writeData();
+      auto received = receiver->readData();
+      packets.appendAll(receiver->receivePackets());
+      if (!received)
+        Thread::sleep(1);
+    }
+    ASSERT_EQ(packets.size(), 3u);
+    EXPECT_EQ(convert<ProtocolRequestPacket>(packets[0])->requestProtocolVersion, 9u);
+    EXPECT_EQ(convert<ClientContextUpdatePacket>(packets[1])->updateData, payload);
+    EXPECT_EQ(convert<ProtocolRequestPacket>(packets[2])->requestProtocolVersion, 10u);
+  }
+}

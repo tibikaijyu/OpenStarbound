@@ -6,6 +6,35 @@
 
 namespace Star {
 
+namespace {
+constexpr size_t PacketSizeLimit = 64 * 1024 * 1024;
+constexpr size_t PacketBatchLimit = 131072;
+constexpr size_t PumpPacketLimit = 128;
+constexpr size_t PumpByteLimit = 256 * 1024;
+constexpr size_t TcpStagingLimit = PacketSizeLimit + 32;
+}
+
+bool PacketDecodeBatch::decode(List<PacketPtr>& packets, NetCompatibilityRules rules, size_t packetLimit,
+    size_t byteLimit, size_t& bytesDecoded, size_t batchPacketLimit) {
+  DataStreamExternalBuffer stream(bytes);
+  stream.setStreamCompatibilityVersion(rules);
+  stream.seek(cursor);
+  do {
+    if (packets.size() >= packetLimit || bytesDecoded >= byteLimit)
+      return false;
+    if (packetsDecoded >= batchPacketLimit)
+      throw IOException("Packet batch count exceeds its limit");
+    auto packet = createPacket(type);
+    packet->setCompressionMode(compressed ? PacketCompressionMode::Enabled : PacketCompressionMode::Disabled);
+    packet->read(stream, rules);
+    bytesDecoded += stream.pos() - cursor;
+    cursor = stream.pos();
+    ++packetsDecoded;
+    packets.append(std::move(packet));
+  } while (!stream.atEnd());
+  return true;
+}
+
 PacketStatCollector::PacketStatCollector(float calculationWindow)
   : m_calculationWindow(calculationWindow), m_stats(), m_totalBytes(0), m_lastMixTime(0) {}
 
@@ -65,6 +94,9 @@ Maybe<PacketStats> PacketSocket::outgoingStats() const {
 }
 void PacketSocket::setNetRules(NetCompatibilityRules netRules) { m_netRules = netRules; }
 NetCompatibilityRules PacketSocket::netRules() const { return m_netRules; }
+void PacketSocket::setBoundedPump(bool enabled) { m_boundedPump = enabled; }
+bool PacketSocket::boundedPump() const { return m_boundedPump; }
+bool PacketSocket::canQueueOutgoing() const { return !sentPacketsPending(); }
 
 void CompressedPacketSocket::setCompressionStreamEnabled(bool enabled) { m_useCompressionStream = enabled; }
 bool CompressedPacketSocket::compressionStreamEnabled() const { return m_useCompressionStream; }
@@ -112,14 +144,34 @@ void LocalPacketSocket::sendPackets(List<PacketPtr> packets) {
 }
 
 List<PacketPtr> LocalPacketSocket::receivePackets() {
-  MutexLocker locker(m_incomingPipe->mutex);
+  auto pipe = m_incomingPipe.load();
+  if (!pipe)
+    return {};
+  MutexLocker locker(pipe->mutex);
   List<PacketPtr> packets;
-  packets.appendAll(take(m_incomingPipe->queue));
+  if (boundedPump()) {
+    auto count = min(pipe->queue.size(), PumpPacketLimit);
+    packets.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+      packets.append(pipe->queue.takeFirst());
+  } else {
+    packets.appendAll(take(pipe->queue));
+  }
   return packets;
 }
 
 bool LocalPacketSocket::sentPacketsPending() const {
   return false;
+}
+
+bool LocalPacketSocket::canQueueOutgoing() const {
+  if (boundedPump()) {
+    if (auto outgoing = m_outgoingPipe.lock()) {
+      MutexLocker locker(outgoing->mutex);
+      return outgoing->queue.size() < 4 * PumpPacketLimit;
+    }
+  }
+  return true;
 }
 
 bool LocalPacketSocket::writeData() {
@@ -206,11 +258,8 @@ void TcpPacketSocket::sendPackets(List<PacketPtr> packets) {
 
 List<PacketPtr> TcpPacketSocket::receivePackets() {
   PerformanceTelemetry::Scope trace("network.tcp.decode");
-  // How large can uncompressed packets be
-  // this limit is now also used during decompression
-  uint64_t const PacketSizeLimit = 64 << 20;
-  // How many packets can be batched together into one compressed chunk at once
-  uint64_t const PacketBatchLimit = 131072;
+  if (boundedPump())
+    return receiveBoundedPackets();
   List<PacketPtr> packets;
   try {
     DataStreamExternalBuffer ds(m_inputBuffer);
@@ -271,6 +320,57 @@ List<PacketPtr> TcpPacketSocket::receivePackets() {
   return packets;
 }
 
+List<PacketPtr> TcpPacketSocket::receiveBoundedPackets() {
+  List<PacketPtr> packets;
+  try {
+    DataStreamExternalBuffer input(m_inputBuffer);
+    size_t trimPosition = 0;
+    size_t decodedBytes = 0;
+    while (packets.size() < PumpPacketLimit && decodedBytes < PumpByteLimit) {
+      if (!m_decodingBatch) {
+        if (input.atEnd())
+          break;
+        PacketType type;
+        int64_t signedSize;
+        try {
+          type = input.read<PacketType>();
+          signedSize = input.readVlqI();
+        } catch (EofException const&) {
+          break;
+        }
+        if (signedSize < -int64_t(PacketSizeLimit) || signedSize > int64_t(PacketSizeLimit))
+          throw IOException("TCP packet frame exceeds the existing size limit");
+        bool compressed = signedSize < 0;
+        size_t size = compressed ? -signedSize : signedSize;
+        if (size > input.remaining())
+          break;
+        if (!packets.empty() && size > PumpByteLimit - decodedBytes)
+          break; // Allow one complete oversized frame when starting a fresh pump.
+        m_incomingStats.mix(type, size, !compressionStreamEnabled());
+        auto bytes = compressed ? uncompressData(input.ptr() + input.pos(), size, PacketSizeLimit) : input.readBytes(size);
+        if (compressed)
+          input.seek(size, IOSeek::Relative);
+        trimPosition = input.pos();
+        m_decodingBatch = PacketDecodeBatch{type, compressed, std::move(bytes)};
+      }
+
+      if (!m_decodingBatch->decode(packets, netRules(), PumpPacketLimit, PumpByteLimit, decodedBytes, PacketBatchLimit))
+        break;
+      m_decodingBatch.reset();
+    }
+    if (trimPosition)
+      m_inputBuffer.trimLeft(trimPosition);
+    if (m_decodingBatch || packets.size() == PumpPacketLimit || decodedBytes >= PumpByteLimit)
+      PerformanceTelemetry::Scope yield("network.tcp.decode_budget_yield");
+  } catch (IOException const& e) {
+    Logger::warn("I/O error in TcpPacketSocket::receivePackets, closing: {}", outputException(e, false));
+    m_inputBuffer.clear();
+    m_decodingBatch.reset();
+    m_socket->shutdown();
+  }
+  return packets;
+}
+
 bool TcpPacketSocket::sentPacketsPending() const {
   return !m_outputBuffer.empty() || (compressionStreamEnabled() && !m_compressedOutputBuffer.empty());
 }
@@ -290,26 +390,30 @@ bool TcpPacketSocket::writeData() {
           m_compressionStream.compress(m_outputBuffer, m_compressedOutputBuffer);
           m_outputBuffer.clear();
         }
+        size_t allowance = boundedPump() ? PumpByteLimit : std::numeric_limits<size_t>::max();
         do {
-          size_t written = m_socket->send(m_compressedOutputBuffer.ptr(), m_compressedOutputBuffer.size());
+          size_t written = m_socket->send(m_compressedOutputBuffer.ptr(), min(allowance, m_compressedOutputBuffer.size()));
           if (written == 0)
             break;
+          allowance -= written;
           if (tracing)
             transferredBytes += written;
           dataSent = true;
           m_compressedOutputBuffer.trimLeft(written);
           m_outgoingStats.mix(written);
-        } while (!m_compressedOutputBuffer.empty());
+        } while (allowance && !m_compressedOutputBuffer.empty());
       } else {
+        size_t allowance = boundedPump() ? PumpByteLimit : std::numeric_limits<size_t>::max();
         do {
-          size_t written = m_socket->send(m_outputBuffer.ptr(), m_outputBuffer.size());
+          size_t written = m_socket->send(m_outputBuffer.ptr(), min(allowance, m_outputBuffer.size()));
           if (written == 0)
             break;
+          allowance -= written;
           if (tracing)
             transferredBytes += written;
           dataSent = true;
           m_outputBuffer.trimLeft(written);
-        } while (!m_outputBuffer.empty());
+        } while (allowance && !m_outputBuffer.empty());
       }
     }
   } catch (SocketClosedException const& e) {
@@ -330,19 +434,23 @@ bool TcpPacketSocket::readData() {
   size_t transferredBytes = 0;
   bool dataReceived = false;
   try {
-    char readBuffer[1024];
-    while (true) {
-      size_t readAmount = m_socket->receive(readBuffer, 1024);
-      if (readAmount == 0)
-        break;
-      if (tracing)
-        transferredBytes += readAmount;
-      dataReceived = true;
-      if (compressionStreamEnabled()) {
-        m_incomingStats.mix(readAmount);
-        m_decompressionStream.decompress(readBuffer, readAmount, m_inputBuffer);
-      } else {
-        m_inputBuffer.append(readBuffer, readAmount);
+    if (boundedPump()) {
+      dataReceived = readBoundedData(transferredBytes);
+    } else {
+      char readBuffer[1024];
+      while (true) {
+        size_t readAmount = m_socket->receive(readBuffer, sizeof(readBuffer));
+        if (readAmount == 0)
+          break;
+        if (tracing)
+          transferredBytes += readAmount;
+        dataReceived = true;
+        if (compressionStreamEnabled()) {
+          m_incomingStats.mix(readAmount);
+          m_decompressionStream.decompress(readBuffer, readAmount, m_inputBuffer);
+        } else {
+          m_inputBuffer.append(readBuffer, readAmount);
+        }
       }
     }
   } catch (SocketClosedException const& e) {
@@ -354,6 +462,39 @@ bool TcpPacketSocket::readData() {
   if (transferredBytes)
     PerformanceTelemetry::recordTcpTransfer(m_performanceConnectionId, false, transferredBytes, m_inputBuffer.size());
   return dataReceived;
+}
+
+bool TcpPacketSocket::readBoundedData(size_t& transferredBytes) {
+  char readBuffer[16384];
+  size_t startSize = m_inputBuffer.size();
+  while (m_inputBuffer.size() - startSize < PumpByteLimit && m_inputBuffer.size() < TcpStagingLimit) {
+    size_t allowance = min(PumpByteLimit - (m_inputBuffer.size() - startSize), TcpStagingLimit - m_inputBuffer.size());
+    if (compressionStreamEnabled() && (m_hasStreamOutput || !m_compressedInputBuffer.empty())) {
+      size_t before = m_inputBuffer.size();
+      auto consumed = m_decompressionStream.decompressPartial(m_compressedInputBuffer.ptr(),
+          m_compressedInputBuffer.size(), m_inputBuffer, allowance);
+      if (consumed)
+        m_compressedInputBuffer.trimLeft(consumed);
+      m_hasStreamOutput = m_inputBuffer.size() - before == allowance;
+      if (consumed || m_inputBuffer.size() != before)
+        continue;
+    }
+
+    if (transferredBytes >= PumpByteLimit)
+      break;
+    size_t capacity = min(sizeof(readBuffer), min(allowance, PumpByteLimit - transferredBytes));
+    size_t received = m_socket->receive(readBuffer, capacity);
+    if (!received)
+      break;
+    transferredBytes += received;
+    if (compressionStreamEnabled()) {
+      m_incomingStats.mix(received);
+      m_compressedInputBuffer.append(readBuffer, received);
+    } else {
+      m_inputBuffer.append(readBuffer, received);
+    }
+  }
+  return transferredBytes || m_inputBuffer.size() != startSize;
 }
 
 Maybe<PacketStats> TcpPacketSocket::incomingStats() const {
@@ -440,6 +581,29 @@ List<PacketPtr> P2PPacketSocket::receivePackets() {
   PerformanceTelemetry::Scope trace("network.p2p.decode");
   List<PacketPtr> packets;
   try {
+    if (boundedPump()) {
+      size_t decodedBytes = 0;
+      while (packets.size() < PumpPacketLimit && decodedBytes < PumpByteLimit) {
+        if (!m_decodingBatch) {
+          if (m_inputMessages.empty())
+            break;
+          DataStreamBuffer stream(m_inputMessages.takeFirst());
+          auto type = stream.read<PacketType>();
+          bool compressed = stream.read<bool>();
+          auto size = stream.size() - stream.pos();
+          m_incomingStats.mix(type, size, !compressionStreamEnabled());
+          auto bytes = compressed ? uncompressData(stream.ptr() + stream.pos(), size) : stream.readBytes(size);
+          m_decodingBatch = PacketDecodeBatch{type, compressed, std::move(bytes)};
+        }
+        if (!m_decodingBatch->decode(packets, netRules(), PumpPacketLimit, PumpByteLimit, decodedBytes,
+            std::numeric_limits<size_t>::max()))
+          break;
+        m_decodingBatch.reset();
+      }
+      if (m_decodingBatch || !m_inputMessages.empty())
+        PerformanceTelemetry::Scope yield("network.p2p.decode_budget_yield");
+      return packets;
+    }
     for (auto& inputMessage : take(m_inputMessages)) {
       DataStreamBuffer ds(std::move(inputMessage));
 
@@ -478,11 +642,16 @@ bool P2PPacketSocket::writeData() {
 
   if (m_socket) {
     try {
+      size_t writtenBytes = 0;
       while (!m_outputMessages.empty()) {
         if (m_socket->sendMessage(m_outputMessages.first())) {
-          m_outgoingStats.mix(m_outputMessages.first().size());
+          auto size = m_outputMessages.first().size();
+          m_outgoingStats.mix(size);
           m_outputMessages.removeFirst();
           workDone = true;
+          writtenBytes += size;
+          if (boundedPump() && writtenBytes >= PumpByteLimit)
+            break;
         } else {
           break;
         }
@@ -501,12 +670,18 @@ bool P2PPacketSocket::readData() {
 
   if (m_socket) {
     try {
+      if (boundedPump() && (m_decodingBatch || !m_inputMessages.empty()))
+        return false;
+      size_t receivedBytes = 0;
       while (auto message = m_socket->receiveMessage()) {
         m_incomingStats.mix(message->size());
         m_inputMessages.append(compressionStreamEnabled()
           ? m_decompressionStream.decompress(*message)
           : *message);
         workDone = true;
+        receivedBytes += m_inputMessages.last().size();
+        if (boundedPump() && (receivedBytes >= PumpByteLimit || m_inputMessages.size() >= PumpPacketLimit))
+          break;
       }
     } catch (StarException const& e) {
       Logger::warn("Exception in P2PPacketSocket::readData, closing: {}", outputException(e, false));

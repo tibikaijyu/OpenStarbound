@@ -19,6 +19,7 @@
 #include "StarUniverseServerLuaBindings.hpp"
 #include "StarCelestialLuaBindings.hpp"
 #include "StarVersioningDatabase.hpp"
+#include "StarPerformanceTelemetry.hpp"
 
 namespace Star {
 
@@ -36,6 +37,7 @@ static StringList const& shipsForSpecies(StringMap<StringList> const& speciesShi
 UniverseServer::UniverseServer(String const& storageDir, bool const& isLocal)
     : Thread("UniverseServer"),
       m_workerPool("UniverseServerWorkerPool"),
+      m_worldStartPool("UniverseWorldStartPool"),
       m_clients(MinClientConnectionId, MaxClientConnectionId) {
   m_isLocal = isLocal;
   
@@ -94,6 +96,11 @@ UniverseServer::UniverseServer(String const& storageDir, bool const& isLocal)
 
   m_teamManager = make_shared<TeamManager>();
   m_workerPool.start(universeConfig.getUInt("workerPoolThreads"));
+  m_boundedWorldStarts = configuration->getPath("performance.multiplayer.boundedWorldStarts", false).toBool();
+  if (m_boundedWorldStarts) {
+    m_worldStartPool.start(1);
+    Logger::info("UniverseServer: Bounded world preparation enabled (one background loader)");
+  }
 
   m_commandProcessor = make_shared<CommandProcessor>(this);
   m_chatProcessor = make_shared<ChatProcessor>();
@@ -102,7 +109,8 @@ UniverseServer::UniverseServer(String const& storageDir, bool const& isLocal)
   size_t networkWorkerThreads = universeConfig.optUInt("networkWorkerThreads").value(0);
   m_connectionServer = make_shared<UniverseConnectionServer>(
     bind(&UniverseServer::packetsReceived, this, _1, _2, _3),
-    networkWorkerThreads);
+    networkWorkerThreads,
+    configuration->getPath("performance.multiplayer.connectionBudgets", false).toBool());
 
   m_pause = make_shared<atomic<bool>>(false);
 
@@ -113,6 +121,7 @@ UniverseServer::~UniverseServer() {
   stop();
   stopLua();
   join();
+  m_worldStartPool.stop();
   m_workerPool.stop();
 
   RecursiveMutexLocker locker(m_mainLock);
@@ -662,6 +671,7 @@ void UniverseServer::run() {
   Logger::info("UniverseServer: Stopping UniverseServer");
 
   try {
+    m_worldStartPool.stop();
     m_workerPool.stop();
 
     if (tcpServer) {
@@ -989,8 +999,10 @@ void UniverseServer::warpPlayers() {
     bool deploy = warp.second;
 
     auto clientContext = m_clients.value(clientId);
-    if (!clientContext)
+    if (!clientContext) {
+      m_pendingPlayerWarps.remove(clientId);
       continue;
+    }
 
     if (auto toPlayerUuid = warpAction.ptr<WarpToPlayer>()) {
       bool authorized = clientContext->isAdmin() || !m_secureWarps;
@@ -1045,15 +1057,19 @@ void UniverseServer::warpPlayers() {
                   clientContext->setOrbitWarpAction(systemWorld->clientWarpAction(*clientId));
               }
             }
+            m_connectionServer->sendPackets(clientId, {make_shared<PlayerWarpResultPacket>(true, warpAction, false)});
+            m_pendingPlayerWarps.remove(clientId);
           } else if (auto returnWarp = clientContext->playerReturnWarp()) {
             Logger::info("UniverseServer: Warping player {} failed, returning to '{}'", clientId, printWarpAction(returnWarp));
             m_pendingPlayerWarps[clientId] = {returnWarp, false};
-          } else {
+            clientContext->setPlayerReturnWarp({});
+          } else if (warpToWorld.world != WorldId(ClientShipWorldId(clientContext->playerUuid()))) {
             Logger::info("UniverseServer: Warping player {} failed, returning to ship", clientId);
             m_pendingPlayerWarps[clientId] = {WarpAlias::OwnShip, false};
+          } else {
+            m_connectionServer->sendPackets(clientId, {make_shared<PlayerWarpResultPacket>(false, warpAction, false)});
+            m_pendingPlayerWarps.remove(clientId);
           }
-          m_connectionServer->sendPackets(clientId, {make_shared<PlayerWarpResultPacket>(true, warpAction, false)});
-          m_pendingPlayerWarps.remove(clientId);
         } else {
           Logger::info("UniverseServer: Warping player {} failed, invalid spawn target '{}'", clientId, printSpawnTarget(warpToWorld.target));
           locker.lock();
@@ -2623,6 +2639,10 @@ WorldServerThreadPtr UniverseServer::createWorld(WorldId const& worldId) {
 
 Maybe<WorldServerThreadPtr> UniverseServer::triggerWorldCreation(WorldId const& worldId) {
   if (!m_worlds.contains(worldId)) {
+    if (!worldStartCapacityAvailable()) {
+      PerformanceTelemetry::Scope deferred("network.world.start_deferred");
+      return {}; // The pending warp or world request retries this on a later tick.
+    }
     if (auto promise = makeWorldPromise(worldId)) {
       m_worlds.add(worldId, promise.take());
       return {};
@@ -2648,6 +2668,22 @@ Maybe<WorldServerThreadPtr> UniverseServer::triggerWorldCreation(WorldId const& 
       return WorldServerThreadPtr();
     }
   }
+}
+
+WorkerPool& UniverseServer::worldStartPool() {
+  return m_boundedWorldStarts ? m_worldStartPool : m_workerPool;
+}
+
+bool UniverseServer::worldStartCapacityAvailable() const {
+  if (!m_boundedWorldStarts)
+    return true;
+
+  size_t pending = 0;
+  for (auto const& world : m_worlds) {
+    if (world.second && !world.second->done() && ++pending == 16)
+      return false;
+  }
+  return true;
 }
 
 Maybe<UniverseServer::WorldServerPromise> UniverseServer::makeWorldPromise(WorldId const& worldId) {
@@ -2676,7 +2712,8 @@ Maybe<UniverseServer::WorldServerPromise> UniverseServer::shipWorldPromise(
   auto celestialDatabase = m_celestialDatabase;
   auto universeClock = m_universeClock;
 
-  return WorldServerPromise(m_workerPool.addProducer<WorldServerThreadPtr>([this, clientShipWorldId, clientContext, speciesShips, celestialDatabase, universeClock]() {
+  return WorldServerPromise(worldStartPool().addProducer<WorldServerThreadPtr>([this, clientShipWorldId, clientContext, speciesShips, celestialDatabase, universeClock]() {
+    PerformanceTelemetry::Scope prepare("network.world.prepare_ship");
     WorldServerPtr shipWorld;
 
     auto shipChunks = clientContext->shipChunks();
@@ -2756,7 +2793,8 @@ Maybe<UniverseServer::WorldServerPromise> UniverseServer::celestialWorldPromise(
   auto celestialDatabase = m_celestialDatabase;
   auto universeClock = m_universeClock;
 
-  return WorldServerPromise(m_workerPool.addProducer<WorldServerThreadPtr>([this, celestialWorldId, storageDirectory, celestialDatabase, universeClock]() {
+  return WorldServerPromise(worldStartPool().addProducer<WorldServerThreadPtr>([this, celestialWorldId, storageDirectory, celestialDatabase, universeClock]() {
+    PerformanceTelemetry::Scope prepare("network.world.prepare_planet");
     WorldServerPtr worldServer;
     String storageFile = File::relativeTo(storageDirectory, strf("{}.world", celestialWorldId.filename()));
     if (File::isFile(storageFile)) {
@@ -2795,7 +2833,8 @@ Maybe<UniverseServer::WorldServerPromise> UniverseServer::celestialWorldPromise(
 Maybe<UniverseServer::WorldServerPromise> UniverseServer::instanceWorldPromise(InstanceWorldId const& instanceWorldId) {
   auto storageDirectory = m_storageDirectory;
   auto universeClock = m_universeClock;
-  return WorldServerPromise(m_workerPool.addProducer<WorldServerThreadPtr>([this, storageDirectory, instanceWorldId, universeClock]() {
+  return WorldServerPromise(worldStartPool().addProducer<WorldServerThreadPtr>([this, storageDirectory, instanceWorldId, universeClock]() {
+    PerformanceTelemetry::Scope prepare("network.world.prepare_instance");
     Json worldConfig = Root::singleton().assets()->json("/instance_worlds.config").get(instanceWorldId.instance);
     uint64_t worldSeed;
     if (worldConfig.contains("seed"))
@@ -2918,7 +2957,8 @@ Maybe<UniverseServer::WorldServerPromise> UniverseServer::instanceWorldPromise(I
 Maybe<UniverseServer::WorldServerPromise> UniverseServer::customWorldPromise(CustomWorldId const& customWorldId, Maybe<WorldTemplatePtr> worldTemplate) {
   auto storageDirectory = m_storageDirectory;
   auto universeClock = m_universeClock;
-  return WorldServerPromise(m_workerPool.addProducer<WorldServerThreadPtr>([this, customWorldId, worldTemplate, storageDirectory, universeClock]() {
+  return WorldServerPromise(worldStartPool().addProducer<WorldServerThreadPtr>([this, customWorldId, worldTemplate, storageDirectory, universeClock]() {
+    PerformanceTelemetry::Scope prepare("network.world.prepare_custom");
     WorldServerPtr worldServer;
 
     if (customWorldId.contains("../") || customWorldId.contains("..\\")) {
@@ -2969,7 +3009,8 @@ Maybe<UniverseServer::WorldServerPromise> UniverseServer::clientCustomWorldPromi
   
   auto producer = [this, clientCustomWorldId, worldTemplate, clientContext](WorldChunks worldChunks) -> WorkerPoolPromise<WorldServerThreadPtr> {
     auto universeClock = m_universeClock;
-    return m_workerPool.addProducer<WorldServerThreadPtr>([this, clientCustomWorldId, worldTemplate, clientContext, universeClock, worldChunks]() {
+    return worldStartPool().addProducer<WorldServerThreadPtr>([this, clientCustomWorldId, worldTemplate, clientContext, universeClock, worldChunks]() {
+      PerformanceTelemetry::Scope prepare("network.world.prepare_client_custom");
       WorldServerPtr worldServer;
       
       if (!worldChunks.empty()) {

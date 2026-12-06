@@ -14,6 +14,7 @@ WorldServerThread::WorldServerThread(WorldServerPtr server, WorldId worldId)
   : Thread("WorldServerThread: " + printWorldId(worldId)),
     m_worldServer(std::move(server)),
     m_worldId(std::move(worldId)),
+    m_boundPacketApplication(Root::singleton().configuration()->getPath("performance.multiplayer.connectionBudgets", false).toBool()),
     m_stop(false),
     m_errorOccurred(false),
     m_shouldExpire(true) {
@@ -93,7 +94,7 @@ List<PacketPtr> WorldServerThread::removeClient(ConnectionId clientId) {
 
   List<PacketPtr> outgoingPackets;
   try {
-    auto incomingPackets = take(m_incomingPacketQueue[clientId]);
+    auto incomingPackets = List<PacketPtr>::from(take(m_incomingPacketQueue[clientId]));
     if (m_worldServer->hasClient(clientId))
       m_worldServer->handleIncomingPackets(clientId, std::move(incomingPackets));
 
@@ -140,7 +141,10 @@ List<ConnectionId> WorldServerThread::erroredClients() const {
 
 void WorldServerThread::pushIncomingPackets(ConnectionId clientId, List<PacketPtr> packets) {
   RecursiveMutexLocker queueLocker(m_queueMutex);
-  m_incomingPacketQueue[clientId].appendAll(std::move(packets));
+  auto& incoming = m_incomingPacketQueue[clientId];
+  if (m_boundPacketApplication && packets.size() + incoming.size() > 8192)
+    throw WorldServerException("Connection exceeded the pending world packet limit");
+  incoming.appendAll(std::move(packets));
 }
 
 List<PacketPtr> WorldServerThread::pullOutgoingPackets(ConnectionId clientId) {
@@ -280,10 +284,21 @@ void WorldServerThread::update(WorldServerFidelity fidelity) {
   RecursiveMutexLocker locker(m_mutex);
   auto unerroredClientIds = m_worldServer->clientIds();
   for (auto clientId : unerroredClientIds) {
-    RecursiveMutexLocker queueLocker(m_queueMutex);
-    auto incomingPackets = take(m_incomingPacketQueue[clientId]);
-    queueLocker.unlock();
+    List<PacketPtr> incomingPackets;
+    {
+      RecursiveMutexLocker queueLocker(m_queueMutex);
+      auto& pending = m_incomingPacketQueue[clientId];
+      if (m_boundPacketApplication) {
+        auto count = min<size_t>(128, pending.size());
+        incomingPackets.reserve(count);
+        for (size_t i = 0; i < count; ++i)
+          incomingPackets.append(pending.takeFirst());
+      } else {
+        incomingPackets = List<PacketPtr>::from(take(pending));
+      }
+    }
     try {
+      PerformanceTelemetry::Scope apply("network.world.apply_packets");
       m_worldServer->handleIncomingPackets(clientId, std::move(incomingPackets));
     } catch (std::exception const& e) {
       Logger::error("WorldServerThread exception caught handling incoming packets for client {}: {}",

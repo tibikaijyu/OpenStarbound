@@ -61,6 +61,18 @@ DecompressionStream::DecompressionStream() : m_dStream(ZSTD_createDStream()) {
 
 DecompressionStream::~DecompressionStream() { ZSTD_freeDStream(m_dStream); }
 
+size_t DecompressionStream::decompressPartial(const char* in, size_t inLen, ByteArray& out, size_t outputLimit) {
+  auto const start = out.size();
+  out.resize(start + outputLimit);
+  ZSTD_inBuffer input{in, inLen, 0};
+  ZSTD_outBuffer output{out.ptr() + start, outputLimit, 0};
+  auto result = ZSTD_decompressStream(m_dStream, &output, &input);
+  out.resize(start + output.pos);
+  if (ZSTD_isError(result))
+    throw IOException(strf("ZSTD decompression error {}", ZSTD_getErrorName(result)));
+  return input.pos;
+}
+
 void DecompressionStream::decompress(const char* in, size_t inLen, ByteArray& out) {
   size_t const dOutSize = ZSTD_DStreamOutSize();
   ZSTD_inBuffer inBuffer = {in, inLen, 0};

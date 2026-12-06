@@ -63,6 +63,7 @@ public:
   // Returns true if any sent packets on the queue are still not completely
   // written.
   virtual bool sentPacketsPending() const = 0;
+  virtual bool canQueueOutgoing() const;
 
   // Write all data possible without blocking, returns true if any data was
   // actually written.
@@ -78,9 +79,25 @@ public:
 
   virtual void setNetRules(NetCompatibilityRules netRules);
   virtual NetCompatibilityRules netRules() const;
+  void setBoundedPump(bool enabled);
+  bool boundedPump() const;
 
 private:
   NetCompatibilityRules m_netRules;
+  bool m_boundedPump = false;
+};
+
+// A complete transport batch may take several polls to decode. The packet
+// cursor advances only after a whole game packet has been decoded.
+struct PacketDecodeBatch {
+  PacketType type;
+  bool compressed;
+  ByteArray bytes;
+  size_t cursor = 0;
+  size_t packetsDecoded = 0;
+
+  bool decode(List<PacketPtr>& packets, NetCompatibilityRules rules, size_t packetLimit,
+      size_t byteLimit, size_t& bytesDecoded, size_t batchPacketLimit);
 };
 
 class CompressedPacketSocket : public PacketSocket {
@@ -108,6 +125,7 @@ public:
   List<PacketPtr> receivePackets() override;
 
   bool sentPacketsPending() const override;
+  bool canQueueOutgoing() const override;
 
   // write / read for local sockets is actually a no-op, sendPackets places
   // packets directly in the incoming queue of the paired local socket.
@@ -146,6 +164,8 @@ public:
   Maybe<PacketStats> outgoingStats() const override;
 private:
   TcpPacketSocket(TcpSocketPtr socket);
+  List<PacketPtr> receiveBoundedPackets();
+  bool readBoundedData(size_t& transferredBytes);
 
   TcpSocketPtr m_socket;
 
@@ -154,6 +174,9 @@ private:
   ByteArray m_outputBuffer;
   ByteArray m_inputBuffer;
   ByteArray m_compressedOutputBuffer;
+  ByteArray m_compressedInputBuffer;
+  Maybe<PacketDecodeBatch> m_decodingBatch;
+  bool m_hasStreamOutput = false;
   std::uint64_t m_performanceConnectionId = 0;
 };
 
@@ -185,6 +208,7 @@ private:
   PacketStatCollector m_outgoingStats;
   Deque<ByteArray> m_outputMessages;
   Deque<ByteArray> m_inputMessages;
+  Maybe<PacketDecodeBatch> m_decodingBatch;
 };
 
 }

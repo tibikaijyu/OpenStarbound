@@ -354,6 +354,18 @@ private:
     List<Vec2I> roots;
   };
 
+  struct SendPreparation {
+    struct InitialEntity {
+      PacketPtr packet;
+      uint64_t version;
+    };
+
+    HashMap<ServerTileSectorArray::Sector, PacketPtr> sectors;
+    HashMap<pair<Vec2I, Vec2I>, List<EntityPtr>> monitoredRegions;
+    HashMap<pair<pair<VersionNumber, bool>, EntityId>, InitialEntity> initialEntities;
+    size_t initialEntityBytes = 0;
+  };
+
   typedef function<ServerTile const& (Vec2I)> ServerTileGetter;
 
   void init(bool firstTime);
@@ -371,7 +383,8 @@ private:
   TileModificationList doApplyTileModifications(TileModificationList const& modificationList, bool allowEntityOverlap, bool ignoreTileProtection = false, bool updateNeighbors = true);
 
   // Queues pending (step based) updates to the given player
-  void queueUpdatePackets(ConnectionId clientId, bool sendRemoteUpdates);
+  void queueUpdatePackets(ConnectionId clientId, bool sendRemoteUpdates, List<RectI> const& monitoredRegions,
+      SendPreparation* preparation);
   void updateDamage(float dt);
 
   void updateDamagedBlocks(float dt);
@@ -444,8 +457,9 @@ private:
   CollisionGenerator m_collisionGenerator;
   List<CollisionBlock> m_workingCollisionBlocks;
 
-  HashMap<NetCompatibilityRules, HashMap<pair<EntityId, uint64_t>, pair<ByteArray, uint64_t>>> m_netStateCache;
+  HashMap<pair<VersionNumber, bool>, HashMap<pair<EntityId, uint64_t>, pair<ByteArray, uint64_t>>> m_netStateCache;
   OrderedHashMap<ConnectionId, shared_ptr<ClientWorldInfo>> m_clientInfo;
+  bool m_shareSendPreparation = false;
 
   GameTimer m_entityUpdateTimer;
   GameTimer m_tileEntityBreakCheckTimer;

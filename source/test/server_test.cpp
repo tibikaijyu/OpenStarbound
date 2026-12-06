@@ -147,6 +147,29 @@ protected:
   void addFailedWorld(UniverseServer& server, WorldId const& id) {
     server.m_worlds.add(id, {});
   }
+
+  void useBoundedStarts(UniverseServer& server) {
+    server.m_boundedWorldStarts = true;
+  }
+
+  void addPendingWorld(UniverseServer& server, WorldId id) {
+    auto result = RpcPromise<WorldChunks>::createPair();
+    server.m_worlds.add(std::move(id), UniverseServer::WorldServerPromise(
+        [](WorldChunks) -> WorkerPoolPromise<WorldServerThreadPtr> { throw StarException("The fixture never resolves this RPC"); },
+        std::move(result.first)));
+  }
+
+  bool worldStartAvailable(UniverseServer const& server) {
+    return server.worldStartCapacityAvailable();
+  }
+
+  bool deferWorldStart(UniverseServer& server, WorldId const& id) {
+    return !server.triggerWorldCreation(id) && !server.m_worlds.contains(id);
+  }
+
+  void removePendingWorld(UniverseServer& server, WorldId const& id) {
+    server.m_worlds.remove(id);
+  }
 };
 
 TEST_F(UniverseServerWorldMessageTest, StoppedWorldFailsBothMessagesAndContinues) {
@@ -164,6 +187,19 @@ TEST_F(UniverseServerWorldMessageTest, StoppedWorldFailsBothMessagesAndContinues
   EXPECT_EQ(second.error(), Maybe<String>("World is not running"));
   EXPECT_EQ(other.error(), Maybe<String>("Error creating world"));
   processMessages(server);
+}
+
+TEST_F(UniverseServerWorldMessageTest, FullWorldPreparationDefersNewWork) {
+  UniverseServer server(Root::singleton().toStoragePath("universe-world-preparation-test"));
+  useBoundedStarts(server);
+  auto initial = WorldId(CustomWorldId(String("preparation-initial")));
+  addPendingWorld(server, initial);
+  for (int index = 1; index < 16; ++index)
+    addPendingWorld(server, CustomWorldId(strf("preparation-{}", index)));
+  EXPECT_FALSE(worldStartAvailable(server));
+  EXPECT_TRUE(deferWorldStart(server, CustomWorldId(String("preparation-deferred"))));
+  removePendingWorld(server, initial);
+  EXPECT_TRUE(worldStartAvailable(server));
 }
 
 class WorldServerFidelityTest : public testing::Test {
