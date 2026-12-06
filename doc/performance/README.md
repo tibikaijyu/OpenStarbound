@@ -1,0 +1,77 @@
+# Phase 0 benchmarks
+
+The plan pins `bf99d5bfa6d6403a2f81b20161a7da1ce7324087` and compares it with release `v0.1.15.1` (`e604e078e89310f1212dd20f5cd01bd59d25300b`). Build the unmodified checkout and the instrumented checkout in their own trees. On Windows, run the following from each tree's `source/` directory in the x64 developer environment.
+
+```powershell
+cmake --preset windows-release
+cmake --build --preset windows-release
+ctest --preset windows-release --output-on-failure
+```
+
+## Prepare a run
+
+Use Python 3.11 or newer. Pass the licensed `packed.pak`, the `opensb.pak` for the matching executable, and a new run directory. Supply one `--mod` per input for M1 or M2. The script stores MOD copies in the run directory and records each input hash. Use `--seed-storage` with an offline copy of a disposable checkpoint. Each run has its own storage and log directories. The boot and runtime configs both disable Workshop auto-discovery.
+
+```powershell
+python scripts/performance/fixture.py <new-directory> --binary <starbound.exe> `
+  --revision <40-character-sha> --profile M0 --scenario B00 `
+  --asset <packed.pak> --asset <opensb.pak> --target-hz 60 --telemetry
+```
+
+From the executable's working directory, launch it with `-bootconfig <absolute-run-directory>/sbinit.config`. Use `--telemetry` for the instrumented build. When running a staged dedicated server, `server_smoke.py <run-directory>` verifies its loopback listen log and graceful exit. A normal shutdown writes the telemetry files. `observe_launch.py <run-directory> client` checks the actual revision, asset set and load order, and Workshop setting. Use `server` for dedicated runs. The game's MOD priorities can reorder assets, so compare the observed order across runs.
+
+For an automatic Windows run, stage one saved player with `--seed-storage` and use `--autojoin singleplayer` for the instrumented build. Use `--autojoin loopback` with the port of a separate staged dedicated server. Then call `run_client.ps1 -Run <run>`. The runner waits for the world-entry marker, applies the warmup and measurement durations, and requests a graceful shutdown. It records private and working-set memory during run windows without PresentMon. Use `-PresentMon <PresentMon.exe>` to record OS display events for the selected PID.
+
+On Windows, pass `--affinity-mask <hex-mask>` to `server_smoke.py` to set and verify the staged server's affinity at launch. With a positive `--hold-seconds`, `--stop-file <path>` lets a coordinating script request a graceful shutdown before the time limit.
+
+To add fixed delay in a dedicated-server test, use different loopback ports for the server and `loopback_delay.py`, and set the client's port to the relay. The relay preserves stream order, applies the configured delay in each direction and saves observed queue and byte totals. `--pause-at` and `--pause-ms` add a transient break in forwarding. Its traffic stays on loopback. The report includes the pause and the neighboring writes in `perf_counter_ns`. On Windows this allows comparison with the game's QPC-based telemetry.
+
+## Quest fixture
+
+Use a fresh disposable character for each load tier. Generate fixture source with the following command and pass its directory as an M1 MOD.
+
+```powershell
+python scripts/performance/quest_fixture.py <new-mod-directory> --history 100 --active 20
+```
+
+History counts are 0, 100, 1000 and 5000. Active counts are 0, 20 and 100. Progress is driven by the real `player.startQuest` API and a quest update script that calls `quest.complete`. The player script logs `[perf-fixture] ready` after checking every generated quest. Save and exit after this marker. Use a fresh copy of that checkpoint for each run. For B06 keep the active count constant. For B07 keep history constant and use `--markers` to give the active quests an item indicator. The headless trace runs the same matching and nonmatching queries on both marker variants. Use `--gtest_filter=PerformanceQuestFixture.QuestLifecycle` with the generated MOD to exercise offer, explicit tracking, failure, reoffer, completion and the `customIndicator` result.
+
+Alternatively, stage a disposable M1 run for the `game_tests` executable and call it with its boot config and `--gtest_filter=PerformanceQuestFixture.SaveCheckpoint`. The game test environment clears its own player and universe directories at startup. Give it a fresh test directory. On success, pass `<test-run>/storage/phase0-quest-checkpoint` as `--seed-storage` when staging the client runs.
+
+For a checkpoint without fixture quests, stage an M0 run for `game_tests` with `--export-base-checkpoint`. Run the `PerformanceQuestFixture.ExportBaseCheckpoint` filter against that boot config. Use the resulting `storage/phase0-base-checkpoint` directory as the starting save for M0 or M2.
+
+For fixed-tick movement, generate M1 with `--movement-replay` and stage it on a base checkpoint with the intro complete. Pass its `perf_fixture/replay.config` as `--input-schedule`. The script repeats the same right and left input, resets to the starting point at each cycle, and logs the cycle count and observed horizontal range. Use those observations to verify motion and completion.
+
+Generate M1 with `--index-tests` for `PerformanceQuestFixture.QuestIndexTracksLiveState`. It checks journal filtering, world tracking, message order, mutable markers, dismissed quest dialogs and a saved-state reload. `interop_fixture.py <new-mod-directory> json` exercises the player property conversion with a fixed array. Use `drawable` as the second argument to exercise repeated asset-path conversion. The drawable fixture uses an unrendered animator part and records when the workload has completed 60 updates.
+
+## Texture upload verification
+
+Build `renderer_upload_test` explicitly from a GUI-enabled build with `BUILD_TESTING`. The program starts a hidden OpenGL context and reads back texture data after a full allocation, a format or size change, row updates and repeated input. Its exit status reports whether every readback matched. For an in-world comparison, use the same save and rendering settings and vary only `reuseTextureStorage` in `/rendering/opengl.config`. The default is enabled. The texture byte count covers the application upload calls and the separate counters record image redefinitions, dynamic subimage updates and atlas updates.
+
+## Collect and summarize
+
+The runtime setting `performanceTelemetry` enables collection under `storage/performance/`. The setting defaults to off. Use fresh run storage if the directory already exists. The client records process-local steady-clock nanoseconds for loop, update, render, swap submission and return. Frame tick IDs count application update calls. OpenGL timer samples arrive from a deferred query ring, and unsupported or pending samples have an empty field. Texture bytes cover the pixel data passed by the OpenStarbound texture and atlas upload functions. Draw counts cover calls from the built-in world renderer. The spans file contains timings for client update, quest, Lua GC, tile setup, lighting wait, network encode/decode and saves. `worlds.csv` records world loop iterations, update cost, the scheduler's debt estimate, and effective fidelity. `connections.csv` records TCP payload bytes transferred through the socket and the size of the application buffers. Thread, world and connection identifiers are process-local. Covered spans can overlap, so summing them may count the same time multiple times.
+
+```powershell
+python scripts/performance/summarize.py <run>/storage/performance --target-hz 60 `
+  --after-event event.world.ready --skip-seconds 120 --duration-seconds 600
+python scripts/performance/summarize.py <capture.csv> --target-hz 60 --presentmon-v1
+```
+
+In client frame records, `submit_ns` marks the completion of the render stage before any frame fence is issued. `swap_begin_ns` marks the call to `SDL_GL_SwapWindow`, and `swap_return_ns` marks its return. The summarizer reports the fence submission and the swap window separately. In older captures without `swap_begin_ns`, its swap timing covers both operations.
+
+The engine capture has one bounded buffer per record type. Use a shorter capture if a buffer fills. Use a clean exit and keep `capture.json` with the CSVs. For the PresentMon path, capture one process with `--v1_metrics --no_track_input` and trim the CSV to the intended window and swap chain. Report the display mode and missing or discarded events. Evaluate the display gate using OS display events.
+
+## Independent update and render rates
+
+Set `performance.render.targetFps` in the client configuration to an integer from 1 to 240 to enable the fixed-update loop. The default of 0 selects the original loop. `updateRate` controls simulation, with 60 Hz as the default. `performance.render.unfocusedFps` limits background and minimized rendering to 30 FPS by default. Set `performance.render.interpolation` to `off` to display completed ticks directly. The `compatible` default interpolates the local visual pose when the render cap is higher than the update rate.
+
+For a render-rate comparison on a 60 Hz monitor, stage each run with `--render-fps <cap> --no-vsync`. That measures generated frames, including zero-update frames. To compare on the monitor's fixed refresh, use `--vsync --no-adaptive-vsync`, then check the logged effective swap interval. `frames.csv` includes the active render cap, peak overdue update time between frames, missed render slots, GPU queue skips, and ImGui draw-list count. Update and client send/receive spans can be counted in `spans.csv` independently of the number of frames.
+
+On Windows with fixed refresh and an active swap interval of 1, `performance.render.fixedVsyncPhaseAlignment` can defer rendering near the end of the display scan when the render cap nearly matches the refresh rate. Set it to `true` to opt in with VRR disabled. Use `--fixed-vsync-phase-alignment` for a benchmark fixture. Requested deferrals are recorded in `spans.csv` as `event.render.phase_deferral_requested`.
+
+With independent rendering, `performance.render.presentDuringCatchup` can present a due frame before the last overdue update. Set it to `true` to opt in. The window must be visible, the effective swap interval must be 0, 1 or -1, and the GPU queue must have room without a synchronous fallback. The pending update keeps its deadline and runs on the next loop pass. If fixed VSync phase alignment defers the frame, the pending tick can run first. Use `--present-during-catchup` for a benchmark fixture and count `event.render.yielded_last_catchup_tick` in `spans.csv`.
+
+Set `performance.render.tickPhaseAlignment` to `true` to move render deadlines half a render period away from the fixed tick deadlines. This applies when the window is visible, the effective swap interval is 0, and the active render cap is an integer multiple of the update rate with at least two render slots per tick. For example, 240 FPS at 60 updates per second uses a render offset of about 2.08 ms. Tick deadlines stay on the existing schedule. The default is `false`. Use `--tick-phase-alignment` in a benchmark fixture and check the `event.render.tick_phase_enabled` and `event.render.tick_phase_disabled` spans.
+
+For comparative runs, match the actual refresh, screen mode, zoom, fidelity, MOD order, world checkpoint and operation schedule. Run in alternating order at least five times per side. Use short, separately documented traces for detailed profiling. For classification, compare the late frame with overlapping work on its critical path and use external scheduler, GPU, network or storage evidence as needed. B00, B02, B06, B09, B10 and MP03 provide starting points.
