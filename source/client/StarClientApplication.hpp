@@ -101,6 +101,8 @@ private:
   MainAppState m_state = MainAppState::Startup;
   enum class FixtureLaunch { Disabled, SinglePlayer, Loopback, WaitingForWorld };
   FixtureLaunch m_fixtureLaunch = FixtureLaunch::Disabled;
+  Maybe<unsigned> m_fixtureReloadTick;
+  unsigned m_fixtureWorldTicks = 0;
 
   // Valid after applicationInit is called
   MainMixerPtr m_mainMixer;
@@ -125,6 +127,7 @@ private:
   uint64_t m_renderTick = 0;
   bool m_independentRender = false;
   bool m_interpolateRender = false;
+  bool m_tileLookahead = false;
   bool m_snapshotLightRead = false;
   MainInterfacePtr m_mainInterface;
   

@@ -256,6 +256,16 @@ Attempts to synchronously pathfind between the specified positions using the spe
 
 ---
 
+#### `PathQueryRequest` world.requestPlatformerPath(`Vec2F` startPosition, `Vec2F` endPosition, `ActorMovementParameters` movementParameters, `PlatformerAStar::Parameters` searchParameters, `RectI` captureBounds)
+
+Captures a rectangle for a bounded path search and returns a ticket. Both endpoints must lie inside `captureBounds`. The rectangle can cover up to 48 by 48 tiles and must be inside the world without crossing its wrap boundary. Set `maxNodesToSearch` to a value from 1 to 128. The function returns `nil` if the capture or the shared scheduler cannot accept the request. Use `world.findPlatformerPath` for other inputs.
+
+#### `String`, `PlatformerAStar::Path` world.pollPlatformerPath(`PathQueryRequest` ticket, `Vec2F` currentStartPosition)
+
+Returns `pending` while the search is in progress. `complete` returns a path and consumes the ticket. `noPath` reports a completed search with no path. `stale` means the captured world state or starting position has changed, or the ticket is older than 120 simulation ticks. `retry` indicates a failed snapshot search, including a search that needed tiles outside `captureBounds`. Submit a fresh request or use `world.findPlatformerPath` after `stale` or `retry`. A ticket which was already resolved returns `consumed`. Dropping the ticket releases its scheduler reservation when pending computation stops.
+
+---
+
 #### `PlatformerAStar::PathFinder` world.platformerPathStart(`Vec2F` startPosition, `Vec2F` endPosition, `ActorMovementParameters` movementParameters, `PlatformerAStar::Parameters` searchParameters)
 
 Creates and returns a Lua UserData value which can be used for pathfinding over multiple frames. The `PathFinder` returned has the following two methods:

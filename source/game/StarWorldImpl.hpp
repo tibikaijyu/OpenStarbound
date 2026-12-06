@@ -165,8 +165,8 @@ namespace WorldImpl {
     return pair<Vec2F, Vec2I>(position, normal);
   }
 
-  template <typename TileSectorArray>
-  inline LiquidLevel liquidLevel(shared_ptr<TileSectorArray> const& tileSectorArray, RectF const& region) {
+  template <typename VisitTiles>
+  LiquidLevel liquidLevelFromTiles(RectF const& region, VisitTiles const& visitTiles) {
     if (region.isEmpty())
       return LiquidLevel();
 
@@ -176,10 +176,9 @@ namespace WorldImpl {
     // common liquid is reported.
     float totalSpace = 0;
     Map<LiquidId, float> totals;
-    tileSectorArray->tileEach(sampleRect, [&region, &totalSpace, &totals](Vec2I const& pos, typename TileSectorArray::Tile const& tile) {
+    visitTiles(sampleRect, [&region, &totalSpace, &totals](Vec2I const& pos, LiquidLevel liquidLevel) {
         float blockIncidence = RectF(pos[0], pos[1], pos[0] + 1, pos[1] + 1).overlap(region).volume();
         totalSpace += blockIncidence;
-        auto liquidLevel = tile.liquid;
         if (liquidLevel.liquid != EmptyLiquidId)
           totals[liquidLevel.liquid] += min(1.0f, liquidLevel.level) * blockIncidence;
       });
@@ -195,6 +194,15 @@ namespace WorldImpl {
       }
     }
     return LiquidLevel(maximumLiquidId, totalLiquidLevel / totalSpace);
+  }
+
+  template <typename TileSectorArray>
+  inline LiquidLevel liquidLevel(shared_ptr<TileSectorArray> const& tileSectorArray, RectF const& region) {
+    return liquidLevelFromTiles(region, [&](RectI const& sampleRect, auto const& sample) {
+      tileSectorArray->tileEach(sampleRect, [&](Vec2I const& pos, typename TileSectorArray::Tile const& tile) {
+        sample(pos, tile.liquid);
+      });
+    });
   }
 
   template <typename TileSectorArray>

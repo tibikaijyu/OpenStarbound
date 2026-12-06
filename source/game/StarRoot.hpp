@@ -8,6 +8,8 @@
 
 namespace Star {
 
+class PerformanceScheduler;
+
 STAR_CLASS(ItemDatabase);
 STAR_CLASS(MaterialDatabase);
 STAR_CLASS(ObjectDatabase);
@@ -143,6 +145,7 @@ public:
 
   AssetsConstPtr assets() override;
   ConfigurationPtr configuration() override;
+  shared_ptr<PerformanceScheduler> performanceScheduler();
 
   ObjectDatabaseConstPtr objectDatabase();
   PlantDatabaseConstPtr plantDatabase();
@@ -220,6 +223,8 @@ private:
 
   ConfigurationPtr m_configuration;
   Mutex m_configurationMutex;
+  shared_ptr<PerformanceScheduler> m_performanceScheduler;
+  Mutex m_performanceSchedulerMutex;
 
   ObjectDatabasePtr m_objectDatabase;
   Mutex m_objectDatabaseMutex;

@@ -19,11 +19,14 @@ typedef function<void(World*)> WorldAction;
 
 class World {
 public:
+  World();
   virtual ~World() {}
 
   // Will remain constant throughout the life of the world.
   virtual ConnectionId connection() const = 0;
   virtual WorldGeometry geometry() const = 0;
+  uint64_t pathQueryIdentity() const { return m_pathQueryIdentity; }
+  virtual uint64_t pathQueryGeneration() const { return 0; }
 
   // Update frame counter.  Returns the frame that is *currently* being
   // updated, not the *last* frame, so during the first call to update(), this
@@ -212,6 +215,9 @@ public:
 
   template <typename EntityT>
   List<shared_ptr<EntityT>> atTile(Vec2I const& pos) const;
+
+private:
+  uint64_t const m_pathQueryIdentity;
 };
 
 template <typename EntityT>

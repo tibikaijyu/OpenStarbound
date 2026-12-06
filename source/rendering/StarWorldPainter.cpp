@@ -45,6 +45,11 @@ void WorldPainter::setCameraPosition(WorldGeometry const& geometry, Vec2F const&
   m_camera.setCenterWorldPosition(position);
 }
 
+void WorldPainter::scheduleTiles(WorldRenderData const& renderData, uint64_t snapshotTick) {
+  if (m_tilePainter)
+    m_tilePainter->schedule(camera(), renderData, snapshotTick);
+}
+
 WorldCamera& WorldPainter::camera() {
   if (m_renderCamera)
     return *m_renderCamera;

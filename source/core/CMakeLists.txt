@@ -95,6 +95,7 @@ SET (star_core_HEADERS
     StarParametricFunction.hpp
     StarPathEmbed.hpp
     StarPch.hpp
+    StarPerformanceScheduler.hpp
     StarPerformanceTelemetry.hpp
     StarPeriodic.hpp
     StarPeriodicFunction.hpp
@@ -181,6 +182,7 @@ SET (star_core_SOURCES
     StarNetElementSyncGroup.cpp
     StarOptionParser.cpp
     StarPathEmbed.cpp
+    StarPerformanceScheduler.cpp
     StarPerformanceTelemetry.cpp
     StarPerlin.cpp
     StarRandom.cpp

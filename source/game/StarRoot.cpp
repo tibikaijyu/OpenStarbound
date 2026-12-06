@@ -1,4 +1,5 @@
 #include "StarRoot.hpp"
+#include "StarPerformanceScheduler.hpp"
 #include "StarIterator.hpp"
 #include "StarJsonExtra.hpp"
 #include "StarFile.hpp"
@@ -397,6 +398,20 @@ AssetsConstPtr Root::assets() {
       Logger::info("Assets digest is {}", hexEncode(assets->digest()));
       return assets;
     });
+}
+
+shared_ptr<PerformanceScheduler> Root::performanceScheduler() {
+  return loadMemberFunction<PerformanceScheduler>(m_performanceScheduler, m_performanceSchedulerMutex,
+      "PerformanceScheduler", [this]() {
+        auto requested = configuration()->getPath("performance.cpu.workers", 0).optUInt();
+        unsigned workers = 0;
+        if (requested && *requested <= 16)
+          workers = *requested;
+        else
+          Logger::warn("Invalid performance.cpu.workers; using 0");
+        Logger::info("PerformanceScheduler: {} CPU workers", workers);
+        return make_shared<PerformanceScheduler>(workers);
+      });
 }
 
 ConfigurationPtr Root::configuration() {

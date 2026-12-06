@@ -92,6 +92,8 @@ SET (star_game_HEADERS
     StarPlant.hpp
     StarPlantDatabase.hpp
     StarPlantDrop.hpp
+    StarPathQueryRequest.hpp
+    StarPathQueryView.hpp
     StarPlatformerAStar.hpp
     StarPlatformerAStarTypes.hpp
     StarPlayer.hpp
@@ -367,6 +369,8 @@ SET (star_game_SOURCES
     StarPlant.cpp
     StarPlantDatabase.cpp
     StarPlantDrop.cpp
+    StarPathQueryRequest.cpp
+    StarPathQueryView.cpp
     StarPlatformerAStar.cpp
     StarPlatformerAStarTypes.cpp
     StarPlayer.cpp

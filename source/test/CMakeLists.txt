@@ -42,6 +42,7 @@ SET (star_core_tests_SOURCES
       net_states_test.cpp
       ordered_map_test.cpp
       ordered_set_test.cpp
+      performance_scheduler_test.cpp
       periodic_test.cpp
       poly_test.cpp
       random_test.cpp
@@ -75,6 +76,7 @@ SET (star_game_tests_SOURCES
       function_test.cpp
       item_test.cpp
       mod_storage_test.cpp
+      path_query_view_test.cpp
       performance_quest_fixture_test.cpp
       player_storage_test.cpp
       render_snapshot_test.cpp

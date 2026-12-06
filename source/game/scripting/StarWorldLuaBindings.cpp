@@ -1,6 +1,7 @@
 #include "StarWorldLuaBindings.hpp"
 #include "StarJsonExtra.hpp"
 #include "StarWorld.hpp"
+#include "StarPathQueryRequest.hpp"
 #include "StarBlocksAlongLine.hpp"
 #include "StarSky.hpp"
 #include "StarPlayer.hpp"
@@ -269,6 +270,19 @@ namespace LuaBindings {
     callbacks.registerCallbackWithSignature<void, String, Json>("setProperty", bind(WorldCallbacks::setProperty, world, caller, _1, _2));
     callbacks.registerCallbackWithSignature<Maybe<PlatformerAStar::Path>, Vec2F, Vec2F, ActorMovementParameters, PlatformerAStar::Parameters>("findPlatformerPath", bind(WorldCallbacks::findPlatformerPath, world, _1, _2, _3, _4));
     callbacks.registerCallbackWithSignature<PlatformerAStar::PathFinder, Vec2F, Vec2F, ActorMovementParameters, PlatformerAStar::Parameters>("platformerPathStart", bind(WorldCallbacks::platformerPathStart, world, _1, _2, _3, _4));
+    callbacks.registerCallback("requestPlatformerPath", [world](Vec2F start, Vec2F end, ActorMovementParameters movement,
+        PlatformerAStar::Parameters search, RectI bounds) -> Maybe<shared_ptr<PathQueryRequest>> {
+      auto ticket = PathQueryRequest::prepare(Root::singleton().performanceScheduler(), *world,
+          start, end, std::move(movement), std::move(search), bounds);
+      return ticket ? Maybe<shared_ptr<PathQueryRequest>>(std::move(ticket)) : Maybe<shared_ptr<PathQueryRequest>>{};
+    });
+    callbacks.registerCallback("pollPlatformerPath", [world](shared_ptr<PathQueryRequest> const& ticket,
+        Vec2F currentStart) -> LuaTupleReturn<String, Maybe<PlatformerAStar::Path>> {
+      auto result = ticket->poll(*world, currentStart);
+      String const names[] = {"pending", "complete", "noPath", "stale", "retry", "consumed"};
+      return LuaTupleReturn<String, Maybe<PlatformerAStar::Path>>{
+          names[static_cast<size_t>(result.status)], std::move(result.path)};
+    });
 
     callbacks.registerCallback("type", [world](LuaEngine& engine) -> LuaString {
         if (auto serverWorld = as<WorldServer>(world)) {

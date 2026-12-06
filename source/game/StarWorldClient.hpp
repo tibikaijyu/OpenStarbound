@@ -117,6 +117,7 @@ public:
   // Is this WorldClient properly initialized in a world
   bool inWorld() const;
   uint64_t worldEpoch() const { return m_worldEpoch; }
+  uint64_t pathQueryGeneration() const override { return m_worldEpoch; }
   void resetNetworkInterpolationClock() { m_interpolationTracker.resetClock(); }
   
   bool isHeadless() const;

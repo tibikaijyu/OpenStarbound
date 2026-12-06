@@ -5,6 +5,8 @@
 #include "StarMaterialRenderProfile.hpp"
 #include "StarDrawable.hpp"
 
+#include <limits>
+
 namespace Star {
 
 STAR_CLASS(Assets);
@@ -40,6 +42,7 @@ public:
   static void forEachRenderTile(WorldRenderData const& renderData, RectI const& worldCoordRange, Function&& function);
 
   static uint64_t hashTileRegion(WorldRenderData const& renderData, RectI const& worldCoordRange, TileHashData data);
+  static Vec2I canonicalChunkIndex(Vec2I index, unsigned chunkSize, unsigned worldWidth);
 
 private:
   friend class TilePainter;
@@ -51,7 +54,7 @@ private:
   template <typename Function>
   static void forEachRenderTileRect(WorldRenderData const& renderData, RectI const& worldCoordRange, Function&& function);
 
-  template <size_t Offset, size_t Length>
+  template <size_t Offset, size_t Length, bool IncludeForeground = false>
   static uint64_t hashTileRegionBytes(WorldRenderData const& renderData, RectI const& worldCoordRange);
 
   static QuadZLevel materialZLevel(uint32_t zLevel, MaterialId material, MaterialHue hue, MaterialColorVariant colorVariant);
@@ -59,7 +62,8 @@ private:
   static QuadZLevel damageZLevel();
 
   static bool determineMatchingPieces(MaterialPieceResultList& resultList, bool* occlude, MaterialDatabaseConstPtr const& materialDb, MaterialRenderMatchList const& matchList,
-    WorldRenderData const& renderData, Vec2I const& basePos, TileLayer layer, bool isMod);
+    WorldRenderData const& renderData, Vec2I const& basePos, TileLayer layer, bool isMod,
+    size_t pieceLimit = std::numeric_limits<size_t>::max());
 
   Vec4B m_backgroundLayerColor;
   Vec4B m_foregroundLayerColor;

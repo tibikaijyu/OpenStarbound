@@ -1,6 +1,7 @@
 #include "StarLogging.hpp"
 #include "StarRandom.hpp"
 #include "StarPlatformerAStar.hpp"
+#include "StarPathQueryView.hpp"
 #include "StarWorld.hpp"
 #include "StarLiquidTypes.hpp"
 #include "StarJsonExtra.hpp"
@@ -57,8 +58,24 @@ namespace PlatformerAStar {
     operator=(rhs);
   }
 
+  PathFinder::PathFinder(shared_ptr<PathQueryView const> query,
+      Vec2F searchFrom,
+      Vec2F searchTo,
+      ActorMovementParameters movementParameters,
+      Parameters searchParameters)
+    : m_query(std::move(query)),
+      m_searchFrom(searchFrom),
+      m_searchTo(searchTo),
+      m_movementParams(std::move(movementParameters)),
+      m_searchParams(std::move(searchParameters)) {
+    if (!m_query)
+      throw PathQueryExtentException("There is no captured region for the path query");
+    initAStar();
+  }
+
   PathFinder& PathFinder::operator=(PathFinder const& rhs) {
     m_world = rhs.m_world;
+    m_query = rhs.m_query;
     m_searchFrom = rhs.m_searchFrom;
     m_searchTo = rhs.m_searchTo;
     m_movementParams = rhs.m_movementParams;
@@ -117,7 +134,7 @@ namespace PlatformerAStar {
     // more quickly when there is a route to the target.
     // We don't really care all that much about getting the optimal path as long
     // as we get one that looks feasible, so we deliberately overestimate here.
-    Vec2F diff = m_world->geometry().diff(fromPosition, toPosition);
+    Vec2F diff = geometry().diff(fromPosition, toPosition);
     // Manhattan distance * 2:
     return 2.0f * (abs(diff[0]) + abs(diff[1]));
   }
@@ -184,7 +201,7 @@ namespace PlatformerAStar {
     bool slopeUp = false;
     Vec2F forwardGroundPos = direction > 0 ? Vec2F(bounds.xMax(), bounds.yMin()) : Vec2F(bounds.xMin(), bounds.yMin());
     Vec2F backGroundPos = direction < 0 ? Vec2F(bounds.xMax(), bounds.yMin()) : Vec2F(bounds.xMin(), bounds.yMin());
-    m_world->forEachCollisionBlock(groundCollisionRect(node.position, BoundBoxKind::Full).padded(1), [&](CollisionBlock const& block) {
+    forEachCollisionBlock(groundCollisionRect(node.position, BoundBoxKind::Full).padded(1), [&](CollisionBlock const& block) {
       if (slopeUp || slopeDown) return;
       for (size_t i = 0; i < block.poly.sides(); ++i) {
         auto side = block.poly.side(i);
@@ -194,9 +211,9 @@ namespace PlatformerAStar {
         auto upper = side.min()[1] > side.max()[1] ? side.min() : side.max();
         if (sideDir[0] != 0 && sideDir[1] != 0 && (lower[1] == round(forwardGroundPos[1]) || upper[1] == round(forwardGroundPos[1]))) {
           float yDir = (sideDir[1] / sideDir[0]) * direction;
-          if (abs(m_world->geometry().diff(forwardGroundPos, lower)[0]) < 0.5 && yDir > 0)
+          if (abs(geometry().diff(forwardGroundPos, lower)[0]) < 0.5 && yDir > 0)
             slopeUp = true;
-          else if (abs(m_world->geometry().diff(backGroundPos, upper)[0]) < 0.5 && yDir < 0)
+          else if (abs(geometry().diff(backGroundPos, upper)[0]) < 0.5 && yDir < 0)
             slopeDown = true;
 
           if (slopeUp || slopeDown) break;
@@ -265,7 +282,7 @@ namespace PlatformerAStar {
 
     // Also allow jumping out of the water if we're at the surface:
     RectF box = boundBox(node.position);
-    if (acceleration(node.position)[1] != 0.0f && m_world->liquidLevel(box).level < 1.0f)
+    if (acceleration(node.position)[1] != 0.0f && liquidLevel(box).level < 1.0f)
       getJumpingNeighbors(node, neighbors);
 
     neighbors.filter([this](Edge& edge) -> bool {
@@ -330,11 +347,11 @@ namespace PlatformerAStar {
 
   Vec2F PathFinder::acceleration(Vec2F pos) const {
     auto const& parameters = m_movementParams;
-    float gravity = m_world->gravity(pos) * parameters.gravityMultiplier.value(1.0f);
+    float localGravity = gravity(pos) * parameters.gravityMultiplier.value(1.0f);
     if (!parameters.gravityEnabled.value(true) || parameters.mass.value(0.0f) == 0.0f)
-      gravity = 0.0f;
+      localGravity = 0.0f;
     float buoyancy = parameters.airBuoyancy.value(0.0f);
-    return Vec2F(0, -gravity * (1.0f - buoyancy));
+    return Vec2F(0, -localGravity * (1.0f - buoyancy));
   }
 
   Vec2F PathFinder::simulateArcCollision(Vec2F position, Vec2F velocity, float dt, bool& collidedX, bool& collidedY) const {
@@ -452,7 +469,7 @@ namespace PlatformerAStar {
   }
 
   bool PathFinder::validPosition(Vec2F pos, BoundBoxKind boundKind) const {
-    return !m_world->rectTileCollision(RectI::integral(boundBox(pos, boundKind)), CollisionSolid);
+    return !rectTileCollision(RectI::integral(boundBox(pos, boundKind)), CollisionSolid);
   }
 
   bool PathFinder::onGround(Vec2F pos, BoundBoxKind boundKind) const {
@@ -460,23 +477,23 @@ namespace PlatformerAStar {
     // Check there is something under the feet.
     // We allow walking over the tops of objects (e.g. trapdoors) without being
     // able to float inside objects.
-    if (m_world->rectTileCollision(RectI::integral(boundBox(pos, boundKind)), CollisionDynamic))
+    if (rectTileCollision(RectI::integral(boundBox(pos, boundKind)), CollisionDynamic))
       // We're inside an object. Don't collide with object directly below our
       // feet:
-      return m_world->rectTileCollision(groundRect, CollisionFloorOnly);
+      return rectTileCollision(groundRect, CollisionFloorOnly);
     // Not inside an object, allow colliding with objects below our feet:
     // We need to be for sure above platforms, but can be up to a full tile
     // below the top of solid blocks because rounded collision polys
-    return m_world->rectTileCollision(groundRect, CollisionAny) || m_world->rectTileCollision(groundRect.translated(Vec2I(0, 1)), CollisionSolid);
+    return rectTileCollision(groundRect, CollisionAny) || rectTileCollision(groundRect.translated(Vec2I(0, 1)), CollisionSolid);
   }
 
   bool PathFinder::onSolidGround(Vec2F pos) const {
-    return m_world->rectTileCollision(groundCollisionRect(pos, BoundBoxKind::Drop), CollisionSolid);
+    return rectTileCollision(groundCollisionRect(pos, BoundBoxKind::Drop), CollisionSolid);
   }
 
   bool PathFinder::inLiquid(Vec2F pos) const {
     RectF box = boundBox(pos);
-    return m_world->liquidLevel(box).level >= m_movementParams.minimumLiquidPercentage.value(0.5f);
+    return liquidLevel(box).level >= m_movementParams.minimumLiquidPercentage.value(0.5f);
   }
 
   RectF PathFinder::boundBox(Vec2F pos, BoundBoxKind boundKind) const {
@@ -532,8 +549,31 @@ namespace PlatformerAStar {
     return {x, y};
   }
 
+  WorldGeometry PathFinder::geometry() const {
+    return m_query ? m_query->geometry() : m_world->geometry();
+  }
+
+  void PathFinder::forEachCollisionBlock(RectI const& bounds, function<void(CollisionBlock const&)> const& visit) const {
+    if (m_query)
+      m_query->forEachCollisionBlock(bounds, visit);
+    else
+      m_world->forEachCollisionBlock(bounds, visit);
+  }
+
+  bool PathFinder::rectTileCollision(RectI const& bounds, CollisionSet const& collisions) const {
+    return m_query ? m_query->rectTileCollision(bounds, collisions) : m_world->rectTileCollision(bounds, collisions);
+  }
+
+  LiquidLevel PathFinder::liquidLevel(RectF const& bounds) const {
+    return m_query ? m_query->liquidLevel(bounds) : m_world->liquidLevel(bounds);
+  }
+
+  float PathFinder::gravity(Vec2F const& position) const {
+    return m_query ? m_query->gravity(position) : m_world->gravity(position);
+  }
+
   float PathFinder::distance(Vec2F a, Vec2F b) const {
-    return m_world->geometry().diff(a, b).magnitude();
+    return geometry().diff(a, b).magnitude();
   }
 }
 

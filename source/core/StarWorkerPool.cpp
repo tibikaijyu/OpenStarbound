@@ -28,7 +28,7 @@ bool WorkerPoolHandle::poll() const {
 void WorkerPoolHandle::finish() const {
   MutexLocker locker(m_impl->mutex);
 
-  if (!m_impl->done)
+  while (!m_impl->done)
     m_impl->condition.wait(m_impl->mutex);
 
   if (m_impl->exception)

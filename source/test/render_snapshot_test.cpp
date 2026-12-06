@@ -368,3 +368,46 @@ TEST(RenderSnapshot, TileRegionHashesDistinguishWhereIdenticalTilesWereCaptured)
   data.geometry = WorldGeometry(120, 80);
   EXPECT_NE(TileDrawer::hashTileRegion(data, range, TileDrawer::TileHashData::Terrain), terrain);
 }
+
+TEST(RenderSnapshot, LiquidRegionHashIncludesCollisionForeground) {
+  WorldRenderData data;
+  data.geometry = WorldGeometry(100, 80);
+  data.tileMinPosition = {98, 4};
+  data.tiles.resize({3, 3});
+  for (unsigned x = 0; x < 3; ++x) {
+    for (unsigned y = 0; y < 3; ++y)
+      data.tiles(x, y) = TileDrawer::DefaultRenderTile;
+  }
+  auto region = RectI::withSize({98, 4}, {3, 3});
+  auto hash = TileDrawer::hashTileRegion(data, region, TileDrawer::TileHashData::Liquid);
+  data.tiles(2, 0).background = 5;
+  EXPECT_EQ(TileDrawer::hashTileRegion(data, region, TileDrawer::TileHashData::Liquid), hash);
+  data.tiles(2, 0).foreground = 10;
+  EXPECT_NE(TileDrawer::hashTileRegion(data, region, TileDrawer::TileHashData::Liquid), hash);
+}
+
+TEST(RenderSnapshot, WrappedChunksShareKeysWhenTheirBoundariesAlign) {
+  EXPECT_EQ(TileDrawer::canonicalChunkIndex({-1, 5}, 16, 96), Vec2I(5, 5));
+  EXPECT_EQ(TileDrawer::canonicalChunkIndex({11, 5}, 16, 96), Vec2I(5, 5));
+  EXPECT_EQ(TileDrawer::canonicalChunkIndex({-1, 5}, 16, 3000), Vec2I(374, 5));
+  EXPECT_EQ(TileDrawer::canonicalChunkIndex({749, 5}, 16, 3000), Vec2I(374, 5));
+  EXPECT_EQ(TileDrawer::canonicalChunkIndex({-1, 5}, 16, 95), Vec2I(-1, 5));
+
+  WorldRenderData data;
+  data.geometry = WorldGeometry(96, 50);
+  data.tileMinPosition = {78, 6};
+  data.tiles.resize({20, 20});
+  for (unsigned x = 0; x < 20; ++x) {
+    for (unsigned y = 0; y < 20; ++y) {
+      data.tiles(x, y) = TileDrawer::DefaultRenderTile;
+      data.tiles(x, y).foreground = 2 + x;
+    }
+  }
+  auto keyFor = [&](Vec2I index) {
+    auto canonical = TileDrawer::canonicalChunkIndex(index, 16, data.geometry.width());
+    auto input = RectI::withSize(canonical * 16, {16, 16}).padded(2);
+    return TileDrawer::hashTileRegion(data, input, TileDrawer::TileHashData::Terrain);
+  };
+  EXPECT_EQ(keyFor({-1, 1}), keyFor({5, 1}));
+  EXPECT_NE(keyFor({-1, 1}), keyFor({0, 1}));
+}

@@ -1,7 +1,15 @@
 #include "StarWorld.hpp"
 #include "StarScriptedEntity.hpp"
 
+#include <atomic>
+
 namespace Star {
+
+namespace {
+  std::atomic<uint64_t> NextPathQueryWorld{uint64_t(1) << 63};
+}
+
+World::World() : m_pathQueryIdentity(NextPathQueryWorld.fetch_add(1, std::memory_order_relaxed)) {}
 
 bool World::isServer() const {
   return connection() == ServerConnectionId;

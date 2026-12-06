@@ -19,6 +19,7 @@ public:
   WorldPainter();
 
   void renderInit(RendererPtr renderer);
+  void scheduleTiles(WorldRenderData const& renderData, uint64_t snapshotTick);
 
   void setCameraPosition(WorldGeometry const& worldGeometry, Vec2F const& position);
 

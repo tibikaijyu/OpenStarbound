@@ -7,6 +7,9 @@
 #include "StarPlatformerAStarTypes.hpp"
 
 namespace Star {
+
+class PathQueryView;
+
 namespace PlatformerAStar {
 
   STAR_CLASS(PathFinder);
@@ -14,6 +17,12 @@ namespace PlatformerAStar {
   class PathFinder {
   public:
     PathFinder(World* world,
+        Vec2F searchFrom,
+        Vec2F searchTo,
+        ActorMovementParameters movementParameters,
+        Parameters searchParameters = Parameters());
+
+    PathFinder(shared_ptr<PathQueryView const> query,
         Vec2F searchFrom,
         Vec2F searchTo,
         ActorMovementParameters movementParameters,
@@ -66,7 +75,14 @@ namespace PlatformerAStar {
     Vec2F roundToNode(Vec2F pos) const;
     float distance(Vec2F a, Vec2F b) const;
 
-    World* m_world;
+    WorldGeometry geometry() const;
+    void forEachCollisionBlock(RectI const& bounds, function<void(CollisionBlock const&)> const& visit) const;
+    bool rectTileCollision(RectI const& bounds, CollisionSet const& collisions) const;
+    LiquidLevel liquidLevel(RectF const& bounds) const;
+    float gravity(Vec2F const& position) const;
+
+    World* m_world = nullptr;
+    shared_ptr<PathQueryView const> m_query;
     Vec2F m_searchFrom;
     Vec2F m_searchTo;
     ActorMovementParameters m_movementParams;

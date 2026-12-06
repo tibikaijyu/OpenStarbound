@@ -201,14 +201,19 @@ void ClientApplication::applicationInit(ApplicationControllerPtr appController) 
   appController->setCursorVisible(true);
 
   auto configuration = m_root->configuration();
+  m_tileLookahead = configuration->getPath("performance.cpu.tileLookahead", false).optBool().value(false);
   if (configuration->get("performanceTelemetry", false).toBool()
       && !PerformanceTelemetry::start(std::filesystem::u8path(m_root->toStoragePath("performance").utf8())))
     Logger::warn("Performance telemetry could not create its output directory");
   auto fixtureLaunch = configuration->get("performanceFixtureAutoJoin", "").toString();
-  if (fixtureLaunch == "singleplayer")
+  if (fixtureLaunch == "singleplayer") {
     m_fixtureLaunch = FixtureLaunch::SinglePlayer;
-  else if (fixtureLaunch == "loopback")
+    auto reloadTick = configuration->get("performanceFixtureReloadTick", 0).optUInt().value(0);
+    if (reloadTick >= 1 && reloadTick <= 1200)
+      m_fixtureReloadTick = unsigned(reloadTick);
+  } else if (fixtureLaunch == "loopback") {
     m_fixtureLaunch = FixtureLaunch::Loopback;
+  }
   bool vsync = configuration->get("vsync").toBool();
   auto adaptiveVsync = configuration->getPath("performance.render.adaptiveVsync", true).optBool();
   if (!adaptiveVsync)
@@ -479,7 +484,9 @@ void ClientApplication::update() {
     if (worldClient && worldClient->inWorld()) {
       // Entity draw callbacks also emit one-shot audio and particles. Finish
       // them on the simulation tick, including ticks that are never drawn.
-      worldClient->render(m_renderSnapshot.world, TilePainter::BorderTileSize);
+      auto tileBorder = m_tileLookahead ? TilePainter::LookaheadTileSize : TilePainter::BorderTileSize;
+      worldClient->render(m_renderSnapshot.world, tileBorder);
+      m_worldPainter->scheduleTiles(m_renderSnapshot.world, m_renderTick);
       m_snapshotLightRead = false;
       m_renderSnapshot.publish({worldClient->worldEpoch(), m_renderTick, m_player->entityId(), m_player->position(),
           m_worldPainter->camera().rawCenterWorldPosition(), m_player->isTeleporting() || worldClient->mainPlayerDead(),
@@ -1188,6 +1195,12 @@ void ClientApplication::updateRunning(float dt) {
         auto stamp = PerformanceTelemetry::now();
         PerformanceTelemetry::recordSpan("event.world.ready", stamp, stamp);
       }
+    }
+    if (m_fixtureReloadTick && m_fixtureLaunch == FixtureLaunch::Disabled && worldClient && worldClient->inWorld()
+        && ++m_fixtureWorldTicks == *m_fixtureReloadTick) {
+      m_fixtureReloadTick.reset();
+      m_root->reload();
+      Logger::info("Performance fixture completed its asset reload");
     }
     auto p2pNetworkingService = app->p2pNetworkingService();
     bool clientIPJoinable = m_root->configuration()->get("clientIPJoinable").toBool();

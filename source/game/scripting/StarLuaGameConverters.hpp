@@ -16,6 +16,8 @@
 
 namespace Star {
 
+class PathQueryRequest;
+
 template <>
 struct LuaConverter<InventorySlot> {
   static LuaValue from(LuaEngine& engine, InventorySlot k);
@@ -41,6 +43,9 @@ struct LuaConverter<PlatformerAStar::Path> {
 
 template <>
 struct LuaConverter<PlatformerAStar::PathFinder> : LuaUserDataConverter<PlatformerAStar::PathFinder> {};
+
+template <>
+struct LuaConverter<shared_ptr<PathQueryRequest>> : LuaUserDataConverter<shared_ptr<PathQueryRequest>> {};
 
 template <>
 struct LuaUserDataMethods<PlatformerAStar::PathFinder> {

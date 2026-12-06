@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstring>
+#include <numeric>
 
 namespace Star {
 
@@ -192,11 +193,25 @@ uint64_t TileDrawer::hashTileRegion(WorldRenderData const& renderData, RectI con
   constexpr size_t LiquidOffset = offsetof(RenderTile, liquidId);
   if (data == TileHashData::Terrain)
     return hashTileRegionBytes<0, LiquidOffset>(renderData, worldCoordRange);
-  return hashTileRegionBytes<LiquidOffset, sizeof(LiquidId) + sizeof(RenderTile::liquidLevel)>(renderData, worldCoordRange);
+  // Liquid quad height also depends on the foreground tile below it.
+  return hashTileRegionBytes<LiquidOffset, sizeof(LiquidId) + sizeof(RenderTile::liquidLevel), true>(renderData, worldCoordRange);
 }
 
-template <size_t Offset, size_t Length>
+Vec2I TileDrawer::canonicalChunkIndex(Vec2I index, unsigned chunkSize, unsigned worldWidth) {
+  if (!chunkSize || !worldWidth)
+    return index;
+
+  auto common = std::gcd(chunkSize, worldWidth);
+  // A chunk grid can repeat after a second wrap when its boundary is
+  // half a chunk off. Avoid moving vertices to very distant coordinates.
+  if (chunkSize / common <= 2)
+    index.setX(pmod(index.x(), static_cast<int>(worldWidth / common)));
+  return index;
+}
+
+template <size_t Offset, size_t Length, bool IncludeForeground>
 uint64_t TileDrawer::hashTileRegionBytes(WorldRenderData const& renderData, RectI const& worldCoordRange) {
+  constexpr size_t ForegroundLength = IncludeForeground ? sizeof(RenderTile::foreground) : 0;
   thread_local ByteArray bytes;
   bytes.clear();
 
@@ -209,11 +224,15 @@ uint64_t TileDrawer::hashTileRegionBytes(WorldRenderData const& renderData, Rect
     bytes.append(reinterpret_cast<char const*>(span.data()), span.size() * sizeof(int));
 
     size_t const startByte = bytes.size();
-    bytes.resize(startByte + size_t(indices.width()) * size_t(indices.height()) * Length);
+    bytes.resize(startByte + size_t(indices.width()) * size_t(indices.height()) * (Length + ForegroundLength));
     auto* destination = bytes.ptr() + startByte;
     renderData.tiles.forEach(Array2S(indices.min()), Array2S(indices.size()), [&](Array2S const&, RenderTile const& tile) {
       std::memcpy(destination, reinterpret_cast<char const*>(&tile) + Offset, Length);
       destination += Length;
+      if constexpr (IncludeForeground) {
+        std::memcpy(destination, &tile.foreground, ForegroundLength);
+        destination += ForegroundLength;
+      }
     });
   });
   return XXH3_64bits(bytes.ptr(), bytes.size());
@@ -243,7 +262,7 @@ TileDrawer::QuadZLevel TileDrawer::damageZLevel() {
 }
 
 bool TileDrawer::determineMatchingPieces(MaterialPieceResultList& resultList, bool* occlude, MaterialDatabaseConstPtr const& materialDb, MaterialRenderMatchList const& matchList,
-    WorldRenderData const& renderData, Vec2I const& basePos, TileLayer layer, bool isMod) {
+    WorldRenderData const& renderData, Vec2I const& basePos, TileLayer layer, bool isMod, size_t pieceLimit) {
   RenderTile const& tile = getRenderTile(renderData, basePos);
 
   auto matchSetMatches = [&](MaterialRenderMatchConstPtr const& match) -> bool {
@@ -345,10 +364,12 @@ bool TileDrawer::determineMatchingPieces(MaterialPieceResultList& resultList, bo
 
       subMatchResult = true;
 
+      if (match->resultingPieces.size() > pieceLimit - resultList.size())
+        throw StarException("Terrain chunk exceeds its CPU preparation budget");
       for (auto const& piecePair : match->resultingPieces)
         resultList.append({piecePair.first, piecePair.second});
 
-      if (determineMatchingPieces(resultList, occlude, materialDb, match->subMatches, renderData, basePos, layer, isMod) && match->haltOnSubMatch)
+      if (determineMatchingPieces(resultList, occlude, materialDb, match->subMatches, renderData, basePos, layer, isMod, pieceLimit) && match->haltOnSubMatch)
         break;
 
       if (match->haltOnMatch)

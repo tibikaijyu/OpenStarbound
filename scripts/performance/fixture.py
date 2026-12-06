@@ -41,6 +41,8 @@ def stage(args):
         raise ValueError("Window dimensions must be positive")
     if args.fullscreen_size and min(args.fullscreen_size) < 1:
         raise ValueError("Fullscreen dimensions must be positive")
+    if args.zoom is not None and not 1 <= args.zoom <= 6:
+        raise ValueError("Fixture zoom must be between 1 and 6")
     if any(p.is_dir() and p in output.parents for p in mods):
         raise ValueError("Run output cannot be inside a MOD source")
     source_storage = args.seed_storage.resolve(strict=True) if args.seed_storage else None
@@ -52,6 +54,8 @@ def stage(args):
         raise ValueError("Autojoin requires an offline checkpoint with one saved player")
     if args.export_base_checkpoint and (args.profile != "M0" or source_storage):
         raise ValueError("Base checkpoint export requires an empty M0 test run")
+    if args.reload_at_tick is not None and (args.autojoin != "singleplayer" or not 1 <= args.reload_at_tick <= 1200):
+        raise ValueError("Reload requires a single-player fixture with a world tick from 1 to 1200")
     input_schedule = None
     if args.input_schedule:
         schedule_file = args.input_schedule.resolve(strict=True)
@@ -101,6 +105,8 @@ def stage(args):
         config["safe"] = {"enableImGui": True}
     if args.export_base_checkpoint:
         config["performanceExportBaseCheckpoint"] = True
+    if args.reload_at_tick is not None:
+        config["performanceFixtureReloadTick"] = args.reload_at_tick
     if args.window_size:
         config.update({"windowedResolution": args.window_size, "fullscreen": False,
                        "borderless": False, "maximized": False})
@@ -111,6 +117,8 @@ def stage(args):
         config.update({"fullscreen": False, "borderless": True, "maximized": False})
     if args.antialiasing is not None:
         config["antiAliasing"] = args.antialiasing
+    if args.zoom is not None:
+        config["zoomLevel"] = args.zoom
     if args.vsync is not None:
         config["vsync"] = args.vsync
     render_config = {}
@@ -130,8 +138,17 @@ def stage(args):
         render_config["interpolation"] = args.render_interpolation
     if render_config:
         config["performance"] = {"render": render_config}
-    for filename in ("starbound.config", "starbound_server.config"):
-        write_json(storage / filename, config)
+    cpu_config = {}
+    if args.cpu_workers is not None:
+        cpu_config["workers"] = args.cpu_workers
+    if args.verify_tile_preparation:
+        cpu_config["verifyTilePreparation"] = True
+    if args.tile_lookahead:
+        cpu_config["tileLookahead"] = True
+    if cpu_config:
+        config.setdefault("performance", {})["cpu"] = cpu_config
+    # The game creates each role's runtime config with the appropriate schema.
+    # Boot defaults carry the same fixture values without a placeholder config.
     write_json(output / "sbinit.config", {
         "assetDirectories": [],
         "assetSources": [p.as_posix() for p in sources],
@@ -190,12 +207,17 @@ if __name__ == "__main__":
     window.add_argument("--window-size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"))
     window.add_argument("--fullscreen-size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"))
     window.add_argument("--borderless", action="store_true")
+    parser.add_argument("--zoom", type=float)
     parser.add_argument("--antialiasing", action=argparse.BooleanOptionalAction)
     parser.add_argument("--vsync", action=argparse.BooleanOptionalAction)
     parser.add_argument("--adaptive-vsync", action=argparse.BooleanOptionalAction)
     parser.add_argument("--fixed-vsync-phase-alignment", action=argparse.BooleanOptionalAction)
     parser.add_argument("--present-during-catchup", action=argparse.BooleanOptionalAction)
     parser.add_argument("--tick-phase-alignment", action=argparse.BooleanOptionalAction)
+    parser.add_argument("--cpu-workers", type=int, choices=range(17), metavar="COUNT")
+    parser.add_argument("--verify-tile-preparation", action="store_true")
+    parser.add_argument("--tile-lookahead", action="store_true")
+    parser.add_argument("--reload-at-tick", type=int)
     parser.add_argument("--enable-imgui", action="store_true")
     parser.add_argument("--render-fps", type=int, choices=range(241), metavar="FPS")
     parser.add_argument("--unfocused-fps", type=int, choices=range(1, 241), metavar="FPS")

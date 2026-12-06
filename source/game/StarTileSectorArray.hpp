@@ -91,7 +91,7 @@ public:
   // function(MultiArray::Element& target, Vec2I const& position, Tile const& source);
   // Called with the defaultTile for out of range positions.
   template <typename MultiArray, typename Function>
-  void tileEachTo(MultiArray& results, RectI const& region, Function&& function) const;
+  void tileEachTo(MultiArray& results, RectI const& region, Function&& function, PerformanceScheduler* scheduler = nullptr) const;
 
   // Function signature here is (Vec2I const&, Tile&).  If a tile position
   // within this range is not valid, the function *will not* be called for that
@@ -105,7 +105,7 @@ public:
   template <typename Function>
   void tileEvalColumns(RectI const& region, Function&& function);
   template <typename Function>
-  void tileEvalColumnsParallel(RectI const& region, Function&& function);
+  void tileEvalColumnsParallel(RectI const& region, Function&& function, PerformanceScheduler* scheduler = nullptr);
 
   // Searches for a tile that satisfies a given condition in a block-area.
   // Returns true on the first instance found.  Passed in function must accept
@@ -329,7 +329,8 @@ MultiArray<std::result_of_t<Function(Vec2I, Tile)>, 2> TileSectorArray<Tile, Sec
 
 template <typename Tile, unsigned SectorSize>
 template <typename MultiArray, typename Function>
-void TileSectorArray<Tile, SectorSize>::tileEachTo(MultiArray& results, RectI const& region, Function&& function) const {
+void TileSectorArray<Tile, SectorSize>::tileEachTo(MultiArray& results, RectI const& region, Function&& function,
+    PerformanceScheduler* scheduler) const {
   if (region.isEmpty()) {
     results.setSize({0, 0});
     return;
@@ -352,7 +353,7 @@ void TileSectorArray<Tile, SectorSize>::tileEachTo(MultiArray& results, RectI co
               function(results.atIndex(arrayColumnIndex + i), Vec2I((int)x + split.xOffset, y + i), m_default);
             }
           return true;
-        }, true);
+        }, true, scheduler);
     }
 
     // Call with default tile for tiles outside of the y-range (to ensure that
@@ -410,7 +411,7 @@ void TileSectorArray<Tile, SectorSize>::tileEvalColumns(RectI const& region, Fun
 
 template <typename Tile, unsigned SectorSize>
 template <typename Function>
-void TileSectorArray<Tile, SectorSize>::tileEvalColumnsParallel(RectI const& region, Function&& function) {
+void TileSectorArray<Tile, SectorSize>::tileEvalColumnsParallel(RectI const& region, Function&& function, PerformanceScheduler* scheduler) {
   for (auto const& split : splitRect(region)) {
     auto clampedRect = yClampRect(split.rect);
     if (!clampedRect.isEmpty()) {
@@ -418,7 +419,7 @@ void TileSectorArray<Tile, SectorSize>::tileEvalColumnsParallel(RectI const& reg
         function(Vec2I((int)x + split.xOffset, (int)y), column, columnSize);
         return true;
       };
-      m_tileSectors.evalColumnsParallel(clampedRect.xMin(), clampedRect.yMin(), clampedRect.width(), clampedRect.height(), fwrapper, false);
+      m_tileSectors.evalColumnsParallel(clampedRect.xMin(), clampedRect.yMin(), clampedRect.width(), clampedRect.height(), fwrapper, false, scheduler);
     }
   }
 }
