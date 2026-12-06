@@ -916,8 +916,12 @@ WorldServerFidelity WorldServer::fidelity() const {
 }
 
 void WorldServer::setFidelity(WorldServerFidelity fidelity) {
+  if (m_fidelityConfig && m_fidelity == fidelity)
+    return;
+  auto config = m_serverConfig.get("fidelitySettings").get(WorldServerFidelityNames.getRight(fidelity));
   m_fidelity = fidelity;
-  m_fidelityConfig = m_serverConfig.get("fidelitySettings").get(WorldServerFidelityNames.getRight(m_fidelity));
+  m_fidelityConfig = std::move(config);
+  m_stepTimings = {};
 }
 
 bool WorldServer::shouldExpire() {
@@ -1005,7 +1009,7 @@ void WorldServer::update(float dt) {
     pair.second->update(pair.second->updateDt(dt));
 
   updateDamage(dt);
-  if (shouldRunThisStep("wiringUpdate"))
+  if (shouldRunThisStep(StepTiming::Wiring))
     m_wireProcessor->process();
 
   m_sky->update(dt);
@@ -1035,22 +1039,22 @@ void WorldServer::update(float dt) {
       addEntity(std::move(projectile));
   }
 
-  if (shouldRunThisStep("liquidUpdate")) {
+  if (shouldRunThisStep(StepTiming::Liquid)) {
     m_liquidEngine->setProcessingLimit(m_fidelityConfig.optUInt("liquidEngineBackgroundProcessingLimit"));
     m_liquidEngine->setNoProcessingLimitRegions(clientMonitoringRegions);
     m_liquidEngine->update();
   }
 
-  if (shouldRunThisStep("fallingBlocksUpdate"))
+  if (shouldRunThisStep(StepTiming::FallingBlocks))
     m_fallingBlocksAgent->update();
 
-  if (auto delta = shouldRunThisStep("blockDamageUpdate"))
+  if (auto delta = shouldRunThisStep(StepTiming::BlockDamage))
     updateDamagedBlocks(*delta * dt);
 
-  if (auto delta = shouldRunThisStep("worldStorageTick"))
+  if (auto delta = shouldRunThisStep(StepTiming::StorageTick))
     m_worldStorage->tick(*delta * GlobalTimestep, &m_worldId);
 
-  if (auto delta = shouldRunThisStep("worldStorageGenerate")) {
+  if (auto delta = shouldRunThisStep(StepTiming::StorageGenerate)) {
     m_worldStorage->generateQueue(m_fidelityConfig.optUInt("worldStorageGenerationLevelLimit"), [this](WorldStorage::Sector a, WorldStorage::Sector b) {
         auto distanceToClosestPlayer = [this](WorldStorage::Sector sector) {
           Vec2F sectorCenter = RectF(*m_worldStorage->regionForSector(sector)).center();
@@ -1086,8 +1090,11 @@ void WorldServer::update(float dt) {
 
   bool sendRemoteUpdates = m_entityUpdateTimer.wrapTick(dt);
   for (auto const& pair : m_clientInfo) {
-    for (auto const& monitoredRegion : pair.second->monitoringRegions(m_entityMap))
-      signalRegion(monitoredRegion.padded(jsonToVec2I(m_serverConfig.get("playerActiveRegionPad"))));
+    for (auto const& monitoredRegion : pair.second->monitoringRegions(m_entityMap)) {
+      if (!m_playerActiveRegionPad)
+        m_playerActiveRegionPad = jsonToVec2I(m_serverConfig.get("playerActiveRegionPad"));
+      signalRegion(monitoredRegion.padded(*m_playerActiveRegionPad));
+    }
     queueUpdatePackets(pair.first, sendRemoteUpdates);
   }
   m_netStateCache.clear();
@@ -1789,6 +1796,8 @@ void WorldServer::init(bool firstTime) {
   auto liquidsDatabase = root.liquidsDatabase();
 
   m_serverConfig = assets->json("/worldserver.config");
+  m_fidelityConfig = {};
+  m_playerActiveRegionPad = {};
   setFidelity(WorldServerFidelity::Medium);
 
   m_worldStorage->setFloatingDungeonWorld(isFloatingDungeonWorld());
@@ -1891,8 +1900,18 @@ void WorldServer::init(bool firstTime) {
   }
 }
 
-Maybe<unsigned> WorldServer::shouldRunThisStep(String const& timingConfiguration) {
-  Vec2U timing = jsonToVec2U(m_fidelityConfig.get(timingConfiguration));
+Maybe<unsigned> WorldServer::shouldRunThisStep(StepTiming step) {
+  static constexpr std::array<char const*, size_t(StepTiming::Count)> names = {"wiringUpdate", "liquidUpdate",
+      "fallingBlocksUpdate", "blockDamageUpdate", "worldStorageTick", "worldStorageGenerate", "environmentUpdate"};
+  auto index = size_t(step);
+  auto& cached = m_stepTimings[index];
+  if (!cached) {
+    auto timing = jsonToVec2U(m_fidelityConfig.get(names[index]));
+    if (timing[0] == 0)
+      throw WorldServerException(strf("Fidelity interval must be positive for {}", names[index]));
+    cached = timing;
+  }
+  auto const& timing = *cached;
   if ((m_currentStep + timing[1]) % timing[0] == 0)
     return timing[0];
   return {};
@@ -2342,7 +2361,7 @@ void WorldServer::queueUpdatePackets(ConnectionId clientId, bool sendRemoteUpdat
     clientInfo->weatherNetVersion = 0;
   }
 
-  if (shouldRunThisStep("environmentUpdate") || weatherDomainChanged) {
+  if (shouldRunThisStep(StepTiming::Environment) || weatherDomainChanged) {
     ByteArray skyDelta;
     tie(skyDelta, clientInfo->skyNetVersion) = m_sky->writeUpdate(clientInfo->skyNetVersion, clientInfo->clientState.netCompatibilityRules());
 

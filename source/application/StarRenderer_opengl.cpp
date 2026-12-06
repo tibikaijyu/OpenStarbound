@@ -1,7 +1,10 @@
 #include "StarRenderer_opengl.hpp"
+#include "StarPerformanceTelemetry.hpp"
 #include "StarJsonExtra.hpp"
 #include "StarCasting.hpp"
 #include "StarLogging.hpp"
+
+#include <cstring>
 
 namespace Star {
 
@@ -306,6 +309,7 @@ OpenGlRenderer::GlFrameBuffer::~GlFrameBuffer() {
 }
 
 void OpenGlRenderer::loadConfig(Json const& config) {
+  m_reuseTextureStorage = config.getBool("reuseTextureStorage", true);
   m_frameBuffers.clear();
 
   // Effects will keep any framebuffer textures they use
@@ -630,8 +634,7 @@ void OpenGlRenderer::setTexture(String const& textureName, ImageView const& imag
     return;
   } else {
     glBindTexture(GL_TEXTURE_2D, ptr->textureId);
-    ptr->textureSize = image.size;
-    uploadTextureImage(image.format, image.size, image.data);
+    setTextureImage(*ptr, image, m_reuseTextureStorage, textureName == "lightMap");
   }
 
   if (m_currentEffect->textures.contains(textureName)) {
@@ -939,6 +942,11 @@ void OpenGlRenderer::GlTextureAtlasSet::copyAtlasPixels(
     throw RendererException("Unsupported texture format in OpenGlRenderer::TextureGroup::copyAtlasPixels");
 
   glTexSubImage2D(GL_TEXTURE_2D, 0, bottomLeft[0], bottomLeft[1], image.width(), image.height(), format, GL_UNSIGNED_BYTE, image.data());
+  if (PerformanceTelemetry::enabled()) {
+    auto& counters = PerformanceTelemetry::renderCounters();
+    ++counters.atlasSubimageCalls;
+    counters.textureUploadBytes += (uint64_t)image.width() * image.height() * image.bytesPerPixel();
+  }
 }
 
 OpenGlRenderer::GlTextureGroup::GlTextureGroup(unsigned atlasNumCells)
@@ -1210,7 +1218,9 @@ bool OpenGlRenderer::logGlErrorSummary(String prefix) {
   return false;
 }
 
-void OpenGlRenderer::uploadTextureImage(PixelFormat pixelFormat, Vec2U size, uint8_t const* data) {
+void OpenGlRenderer::uploadTextureImage(PixelFormat pixelFormat, Vec2U size, uint8_t const* data,
+    bool reuseStorage, unsigned yOffset) {
+  PerformanceTelemetry::Scope trace("gpu.texture.upload_cpu");
   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 
   Maybe<GLenum> internalFormat;
@@ -1236,7 +1246,90 @@ void OpenGlRenderer::uploadTextureImage(PixelFormat pixelFormat, Vec2U size, uin
       throw RendererException("Unsupported texture format in OpenGlRenderer::uploadTextureImage");
   }
 
-  glTexImage2D(GL_TEXTURE_2D, 0, internalFormat.value(format), size[0], size[1], 0, format, type, data);
+  if (reuseStorage)
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, yOffset, size[0], size[1], format, type, data);
+  else
+    glTexImage2D(GL_TEXTURE_2D, 0, internalFormat.value(format), size[0], size[1], 0, format, type, data);
+  if (PerformanceTelemetry::enabled()) {
+    auto& counters = PerformanceTelemetry::renderCounters();
+    if (reuseStorage)
+      ++counters.textureSubimageUpdates;
+    else
+      ++counters.textureUploadRedefinitions;
+    if (data)
+      counters.textureUploadBytes += (uint64_t)size[0] * size[1] * bytesPerPixel(pixelFormat);
+  }
+}
+
+void OpenGlRenderer::setTextureImage(GlLoneTexture& texture, ImageView const& image, bool allowReuse, bool trackRows) {
+  bool canReuse = allowReuse && image.data && !image.empty();
+  bool reuseStorage = canReuse && texture.textureSize == image.size && texture.storageFormat == image.format;
+  // The light map is updated often and normally occupies a small, packed image.
+  constexpr size_t MaxTrackedBytes = 1024 * 1024;
+  size_t rowBytes = 0, imageBytes = 0;
+  if (trackRows && canReuse) {
+    auto pixelBytes = bytesPerPixel(image.format);
+    auto pixels = uint64_t(image.size.x()) * image.size.y();
+    if (pixels <= MaxTrackedBytes / pixelBytes) {
+      rowBytes = size_t(image.size.x()) * pixelBytes;
+      imageBytes = rowBytes * image.size.y();
+    }
+  }
+
+  size_t first = 0, end = image.size.y();
+  if (reuseStorage && imageBytes && texture.previousUpload.size() == imageBytes) {
+    auto sameRow = [&](size_t row) {
+      size_t offset = row * rowBytes;
+      return std::memcmp(texture.previousUpload.ptr() + offset, image.data + offset, rowBytes) == 0;
+    };
+    while (first < end && sameRow(first))
+      ++first;
+    if (first == end)
+      return;
+    while (end > first + 1 && sameRow(end - 1))
+      --end;
+  }
+
+  auto uploadSize = Vec2U(image.size.x(), end - first);
+  auto uploadData = first ? image.data + first * rowBytes : image.data;
+  uploadTextureImage(image.format, uploadSize, uploadData, reuseStorage, first);
+  texture.textureSize = image.size;
+  if (reuseStorage) {
+    if (!imageBytes) {
+      texture.previousUpload.clear();
+    } else if (logGlErrorSummary("OpenGL light map update")) {
+      texture.storageFormat = {};
+      texture.previousUpload.clear();
+    } else {
+      texture.previousUpload.resize(imageBytes);
+      std::memcpy(texture.previousUpload.ptr() + first * rowBytes, uploadData, (end - first) * rowBytes);
+    }
+    return;
+  }
+
+  texture.storageFormat = {};
+  texture.previousUpload.clear();
+  if (!canReuse)
+    return;
+
+  // If the allocation failed, keep using the image definition path on retry.
+  GLint width = 0, height = 0, format = 0;
+  glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+  glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
+  if (width <= 0 || height <= 0 || Vec2U(width, height) != image.size)
+    return;
+  glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+  bool sameFormat = (image.format == PixelFormat::RGB24 && (format == GL_RGB || format == GL_RGB8))
+      || (image.format == PixelFormat::RGBA32 && (format == GL_RGBA || format == GL_RGBA8))
+      || (image.format == PixelFormat::RGB_F && format == GL_RGB32F)
+      || (image.format == PixelFormat::RGBA_F && format == GL_RGBA32F);
+  if (sameFormat) {
+    texture.storageFormat = image.format;
+    if (imageBytes && !logGlErrorSummary("OpenGL light map allocation")) {
+      texture.previousUpload.resize(imageBytes);
+      std::memcpy(texture.previousUpload.ptr(), image.data, imageBytes);
+    }
+  }
 }
 
 void OpenGlRenderer::flushImmediatePrimitives(Mat3F const& transformation) {
@@ -1335,6 +1428,8 @@ void OpenGlRenderer::renderGlBuffer(GlRenderBuffer const& renderBuffer, Mat3F co
 
     glDrawArrays(GL_TRIANGLES, 0, vb.vertexCount);
   }
+  if (PerformanceTelemetry::enabled())
+    PerformanceTelemetry::renderCounters().rendererDrawCalls += renderBuffer.vertexBuffers.size();
 }
 
 //Assumes the passed effect program is currently in use.

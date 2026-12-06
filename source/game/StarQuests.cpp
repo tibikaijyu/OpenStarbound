@@ -337,6 +337,7 @@ bool Quest::showDialog() const {
 
 void Quest::setDialogShown() {
   m_showDialog = false;
+  invalidateQuestIndex();
 }
 
 void Quest::setEntityParameter(String const& paramName, EntityConstPtr const& entity) {
@@ -380,7 +381,10 @@ Maybe<Uuid> Quest::serverUuid() const {
 }
 
 void Quest::setWorldId(Maybe<WorldId> worldId) {
-  m_worldId = worldId;
+  if (m_worldId != worldId) {
+    m_worldId = std::move(worldId);
+    invalidateQuestLog();
+  }
 }
 
 void Quest::setLocation(Maybe<pair<Vec3I, SystemLocation>> location) {
@@ -388,7 +392,10 @@ void Quest::setLocation(Maybe<pair<Vec3I, SystemLocation>> location) {
 }
 
 void Quest::setServerUuid(Maybe<Uuid> serverUuid) {
-  m_serverUuid = serverUuid;
+  if (m_serverUuid != serverUuid) {
+    m_serverUuid = std::move(serverUuid);
+    invalidateQuestLog();
+  }
 }
 
 String Quest::title() const {
@@ -563,8 +570,22 @@ bool Quest::hideCrossServer() const {
 }
 
 void Quest::setState(QuestState state) {
+  auto previous = m_state;
   m_state = state;
   m_lastUpdatedOn = Time::monotonicMilliseconds();
+  invalidateQuestIndex();
+  if (previous == QuestState::Active || state == QuestState::Active)
+    invalidateQuestLog();
+}
+
+void Quest::invalidateQuestIndex() {
+  if (auto revision = m_indexRevisions.lock())
+    ++revision->membership;
+}
+
+void Quest::invalidateQuestLog() {
+  if (auto revision = m_indexRevisions.lock())
+    ++revision->activeLog;
 }
 
 void Quest::initScript() {
@@ -587,6 +608,7 @@ void Quest::initScript() {
   m_scriptComponent.addCallbacks("status", LuaBindings::makeStatusControllerCallbacks(m_player->statusController()));
   m_scriptComponent.addActorMovementCallbacks(m_player->movementController());
   m_inited = true;
+  invalidateQuestIndex();
 
   m_scriptComponent.init(m_player);
 }
@@ -600,6 +622,7 @@ void Quest::uninitScript() {
   m_scriptComponent.removeCallbacks("status");
   m_scriptComponent.removeActorMovementCallbacks();
   m_inited = false;
+  invalidateQuestIndex();
 }
 
 LuaCallbacks Quest::makeQuestCallbacks(Player* player) {

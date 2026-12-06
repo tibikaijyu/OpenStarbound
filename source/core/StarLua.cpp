@@ -1,4 +1,5 @@
 #include "StarLua.hpp"
+#include "StarPerformanceTelemetry.hpp"
 #include "StarArray.hpp"
 #include "StarTime.hpp"
 #include "imgui_lua_bindings.hpp"
@@ -561,6 +562,7 @@ LuaContext LuaEngine::createContext() {
 }
 
 void LuaEngine::collectGarbage(Maybe<unsigned> steps) {
+  PerformanceTelemetry::Scope trace("cpu.lua.gc");
   for (auto handleIndex : take(m_handleFree)) {
     lua_pushnil(m_handleThread);
     lua_replace(m_handleThread, handleIndex);
@@ -1376,13 +1378,19 @@ LuaTable LuaDetail::jsonContainerToTable(LuaEngine& engine, Json const& containe
   if (!container.isType(Json::Type::Array) && !container.isType(Json::Type::Object))
     throw LuaException("jsonContainerToTable called on improper json type");
 
-  auto table = engine.createTable();
+  auto array = container.isType(Json::Type::Array) ? container.arrayPtr() : nullptr;
+  int arrayCapacity = 0;
+  // Lua can choose a different length for a table with holes if its array part
+  // is preallocated. Keep the original construction path for those arrays.
+  if (array && array->size() <= size_t(std::numeric_limits<int>::max())
+      && std::all_of(array->begin(), array->end(), [](Json const& value) { return !value.isNull(); }))
+    arrayCapacity = array->size();
+  auto table = engine.createTable(arrayCapacity, 0);
   auto nils = insertJsonMetatable(engine, table, container.type());
 
-  if (container.isType(Json::Type::Array)) {
-    auto vlist = container.arrayPtr();
-    for (size_t i = 0; i < vlist->size(); ++i) {
-      auto const& val = (*vlist)[i];
+  if (array) {
+    for (size_t i = 0; i < array->size(); ++i) {
+      auto const& val = (*array)[i];
       if (val)
         table.rawSet(i + 1, val);
       else
@@ -1460,6 +1468,8 @@ Maybe<Json> LuaDetail::tableToJsonContainer(LuaTable const& table) {
       && (typeHint == 1 || (typeHint != 2 && !intEntries.empty() && prev(intEntries.end())->first == intEntries.size()));
   if (interpretAsList) {
     JsonArray list;
+    if (!intEntries.empty() && prev(intEntries.end())->first == intEntries.size())
+      list.reserve(intEntries.size());
     for (auto& p : intEntries)
       list.set(p.first - 1, std::move(p.second));
     return Json(std::move(list));

@@ -1,5 +1,6 @@
 #include "StarAssetPath.hpp"
 #include "StarLexicalCast.hpp"
+#include "StarLruCache.hpp"
 
 namespace Star {
 
@@ -58,6 +59,29 @@ AssetPath AssetPath::split(String const& path) {
     components.directives = String(str.substr(end));
 
   return components;
+}
+
+AssetPath AssetPath::splitCached(String const& path) {
+  // Per-thread limit of 32 KiB of UTF-8 keys, plus these bounded parse results.
+  auto const& text = path.utf8();
+  constexpr size_t MaxPathBytes = 512;
+  constexpr size_t MaxEntries = 64;
+  if (text.size() > MaxPathBytes || text.find('?') == std::string::npos)
+    return split(path);
+
+  using Cache = HashLruCache<String, AssetPath, hash<String>, std::equal_to<String>,
+      std::allocator<pair<String const, AssetPath>>>;
+  thread_local Cache paths(MaxEntries);
+  if (auto cached = paths.ptr(path))
+    return *cached;
+
+  auto parsed = split(path);
+  // Returned paths can be used by an asset worker. Keep shared entries frozen
+  // so their lazy image operations cannot be written by multiple callers.
+  if (!parsed.directives.empty() && parsed.directives.forEachAbortable(
+      [](Directives::Entry const& entry, Directives const&) { return !entry.operation.is<NullImageOperation>(); }))
+    return paths.get(path, [&](String const&) { return std::move(parsed); });
+  return parsed;
 }
 
 String AssetPath::join(AssetPath const& components) {

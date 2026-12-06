@@ -154,6 +154,7 @@ private:
   ByteArray m_outputBuffer;
   ByteArray m_inputBuffer;
   ByteArray m_compressedOutputBuffer;
+  std::uint64_t m_performanceConnectionId = 0;
 };
 
 // Wraps a P2PSocket into a PacketSocket

@@ -54,6 +54,7 @@ private:
   OrderedHashMap<Uuid, Json> m_savedPlayersCache;
   BiMap<Uuid, String> m_playerFileNames;
   JsonObject m_metadata;
+  bool m_metadataDirty = true;
 };
 
 }

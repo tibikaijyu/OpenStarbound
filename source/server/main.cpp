@@ -9,6 +9,7 @@
 #include "StarServerQueryThread.hpp"
 #include "StarServerRconThread.hpp"
 #include "StarSignalHandler.hpp"
+#include "StarPerformanceTelemetry.hpp"
 
 using namespace Star;
 
@@ -53,6 +54,9 @@ int main(int argc, char** argv) {
     signalHandler.setHandleInterrupt(true);
 
     auto configuration = root->configuration();
+    if (configuration->get("performanceTelemetry", false).toBool()
+        && !PerformanceTelemetry::start(std::filesystem::u8path(root->toStoragePath("performance").utf8())))
+      Logger::warn("Performance telemetry could not create its output directory");
     {
       Logger::info("{}", rootLoader.getVersionString());
 
@@ -101,6 +105,8 @@ int main(int argc, char** argv) {
       }
     }
 
+    if (!PerformanceTelemetry::finish())
+      Logger::warn("Performance telemetry could not write its output");
     Logger::info("Server shutdown gracefully");
   } catch (std::exception const& e) {
     fatalException(e, true);

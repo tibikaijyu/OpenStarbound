@@ -64,6 +64,7 @@ public:
   void finishFrame();
 
 private:
+  friend class RendererTextureUploadTest;
   struct GlTextureAtlasSet : public TextureAtlasSet<GLuint> {
   public:
     GlTextureAtlasSet(unsigned atlasNumCells);
@@ -123,6 +124,8 @@ private:
 
     GLuint textureId = 0;
     Vec2U textureSize;
+    Maybe<PixelFormat> storageFormat;
+    ByteArray previousUpload;
     TextureAddressing textureAddressing = TextureAddressing::Clamp;
     TextureFiltering textureFiltering = TextureFiltering::Nearest;
   };
@@ -229,7 +232,9 @@ private:
   };
 
   static bool logGlErrorSummary(String prefix);
-  static void uploadTextureImage(PixelFormat pixelFormat, Vec2U size, uint8_t const* data);
+  static void uploadTextureImage(PixelFormat pixelFormat, Vec2U size, uint8_t const* data,
+      bool reuseStorage = false, unsigned yOffset = 0);
+  static void setTextureImage(GlLoneTexture& texture, ImageView const& image, bool allowReuse, bool trackRows = false);
 
   
   static RefPtr<GlLoneTexture> createGlTexture(TextureAddressing addressing, TextureFiltering filtering, Vec2U size = Vec2U(0,0));
@@ -275,6 +280,7 @@ private:
 
   bool m_limitTextureGroupSize;
   bool m_useMultiTexturing;
+  bool m_reuseTextureStorage = true;
   unsigned m_multiSampling; // if non-zero, is enabled and acts as sample count
   bool m_hdrSetting;
   List<shared_ptr<GlTextureGroup>> m_liveTextureGroups;

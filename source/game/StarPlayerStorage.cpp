@@ -1,4 +1,5 @@
 #include "StarPlayerStorage.hpp"
+#include "StarPerformanceTelemetry.hpp"
 #include "StarFile.hpp"
 #include "StarLogging.hpp"
 #include "StarIterator.hpp"
@@ -157,6 +158,7 @@ List<Uuid> PlayerStorage::playerUuidListByName(String const& name, Maybe<Uuid> e
 
 
 Json PlayerStorage::savePlayer(PlayerPtr const& player) {
+  PerformanceTelemetry::Scope trace("save.player");
   auto entityFactory = Root::singleton().entityFactory();
   auto versioningDatabase = Root::singleton().versioningDatabase();
 
@@ -172,7 +174,10 @@ Json PlayerStorage::savePlayer(PlayerPtr const& player) {
     playerCacheData = newPlayerData;
     VersionedJson versionedJson = entityFactory->storeVersionedJson(EntityType::Player, playerCacheData);
     auto fileName = strf("{}.player", uuidFileName(uuid));
-    VersionedJson::writeFile(versionedJson, File::relativeTo(m_storageDirectory, fileName));
+    {
+      PerformanceTelemetry::Scope write("save.player.write");
+      VersionedJson::writeFile(versionedJson, File::relativeTo(m_storageDirectory, fileName));
+    }
     Logger::debug("Saved player {} to {}", Text::stripEscapeCodes(player->name()), fileName);
   }
   return newPlayerData;
@@ -268,6 +273,7 @@ void PlayerStorage::applyShipUpdates(Uuid const& uuid, WorldChunks const& update
 }
 
 void PlayerStorage::moveToFront(Uuid const& uuid) {
+  RecursiveMutexLocker locker(m_mutex);
   m_savedPlayersCache.toFront(uuid);
   writeMetadata();
 }
@@ -292,14 +298,18 @@ void PlayerStorage::backupCycle(Uuid const& uuid) {
 }
 
 void PlayerStorage::setMetadata(String key, Json value) {
+  RecursiveMutexLocker locker(m_mutex);
   auto& val = m_metadata[std::move(key)];
   if (val != value) {
+    m_metadataDirty = true;
     val = std::move(value);
-    writeMetadata();
   }
+  if (m_metadataDirty)
+    writeMetadata();
 }
 
 Json PlayerStorage::getMetadata(String const& key) {
+  RecursiveMutexLocker locker(m_mutex);
   return m_metadata.value(key);
 }
 
@@ -317,10 +327,21 @@ void PlayerStorage::writeMetadata() {
   for (auto const& p : m_savedPlayersCache)
     order.append(p.first.hex());
 
-  m_metadata["order"] = std::move(order);
+  auto& savedOrder = m_metadata["order"];
+  Json currentOrder = std::move(order);
+  if (savedOrder != currentOrder) {
+    m_metadataDirty = true;
+    savedOrder = std::move(currentOrder);
+  }
 
   String filename = File::relativeTo(m_storageDirectory, "metadata");
+  if (!m_metadataDirty && File::isFile(filename))
+    return;
+
+  m_metadataDirty = true;
+  PerformanceTelemetry::Scope write("save.player.metadata_write");
   File::overwriteFileWithRename(Json(m_metadata).printJson(0), filename);
+  m_metadataDirty = false;
 }
 
 }

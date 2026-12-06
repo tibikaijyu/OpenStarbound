@@ -12,12 +12,15 @@
 
 namespace Star {
 
-TestUniverse::TestUniverse(Vec2U clientWindowSize) {
+TestUniverse::TestUniverse(Vec2U clientWindowSize, Maybe<String> checkpointPath) {
   auto& root = Root::singleton();
 
   m_clientWindowSize = clientWindowSize;
 
-  m_storagePath = File::temporaryDirectory();
+  m_keepStorage = bool(checkpointPath);
+  m_storagePath = checkpointPath ? *checkpointPath : File::temporaryDirectory();
+  if (m_keepStorage)
+    File::makeDirectory(m_storagePath);
   auto playerStorage = make_shared<PlayerStorage>(File::relativeTo(m_storagePath, "player"));
   auto statistics = make_shared<Statistics>(File::relativeTo(m_storagePath, "statistics"));
   m_server = make_shared<UniverseServer>(File::relativeTo(m_storagePath, "universe"));
@@ -47,7 +50,8 @@ TestUniverse::~TestUniverse() {
   m_client = {};
   m_server = {};
   m_mainPlayer = {};
-  File::removeDirectoryRecursive(m_storagePath);
+  if (!m_keepStorage)
+    File::removeDirectoryRecursive(m_storagePath);
 }
 
 void TestUniverse::warpPlayer(WorldId worldId) {
@@ -67,6 +71,14 @@ void TestUniverse::update(unsigned times) {
     m_client->update(0.016f);
     Thread::sleep(16);
   }
+}
+
+PlayerPtr TestUniverse::mainPlayer() const {
+  return m_mainPlayer;
+}
+
+WorldClientPtr TestUniverse::worldClient() const {
+  return m_client->worldClient();
 }
 
 List<Drawable> TestUniverse::currentClientDrawables() {

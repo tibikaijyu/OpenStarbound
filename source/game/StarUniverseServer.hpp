@@ -133,6 +133,8 @@ protected:
   virtual void run() override;
 
 private:
+  friend class UniverseServerWorldMessageTest;
+
   struct TimeoutBan {
     int64_t banExpiry;
     String reason;

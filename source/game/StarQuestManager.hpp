@@ -65,6 +65,25 @@ public:
   void update(float dt);
 
 private:
+  struct QuestIndex {
+    uint64_t revision;
+    List<QuestPtr> offers;
+    List<QuestPtr> active;
+    List<QuestPtr> completeDialogs;
+    List<QuestPtr> failedDialogs;
+    List<QuestPtr> scriptQuests;
+    List<pair<String, QuestPtr>> expired;
+  };
+
+  struct ActiveQuestLog {
+    uint64_t revision;
+    Maybe<Uuid> serverUuid;
+    List<QuestPtr> quests;
+    Map<WorldId, QuestPtr> lastQuestByWorld;
+  };
+
+  QuestIndex const& questIndex() const;
+  ActiveQuestLog const& activeQuestLog() const;
   void startInitialQuests();
   void setMostRecentQuestCurrent();
   bool questValidOnServer(QuestPtr quest) const;
@@ -74,6 +93,11 @@ private:
   UniverseClient* m_client;
 
   StringMap<QuestPtr> m_quests;
+  // Notices can outlive a replaced quest or its player. The cached contents
+  // are rebuilt in the original map order on the next query.
+  shared_ptr<QuestIndexRevisions> m_indexRevisions = make_shared<QuestIndexRevisions>();
+  mutable Maybe<QuestIndex> m_index;
+  mutable Maybe<ActiveQuestLog> m_activeQuestLog;
 
   Maybe<String> m_trackedQuestId;
   bool m_trackOnWorldQuests;

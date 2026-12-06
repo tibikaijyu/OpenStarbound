@@ -135,6 +135,36 @@ TEST(LuaJsonTest, TypeConversion) {
   EXPECT_EQ(context.getPath<JsonObject>("var2"), JsonObject());
 }
 
+TEST(LuaJsonTest, RoundTripPreservesDenseAndSparseTableSemantics) {
+  auto engine = LuaEngine::create();
+  auto context = engine->createContext();
+  context.load(R"LUA(
+    function check(value)
+      local sequential = {}
+      for key, item in ipairs(value.dense) do sequential[key] = item end
+      local sparse = jarray()
+      rawset(sparse, 1, "head")
+      rawset(sparse, 3, "tail")
+      return {
+        value = value,
+        sequential = sequential,
+        sameRawLength = rawlen(value.sparse) == rawlen(sparse),
+        mixed = {[1] = "number", stringKey = "text"}
+      }
+    end
+  )LUA");
+
+  Json dense = JsonArray{false, int64_t(9007199254740993), 1.25, u8"雪", JsonArray{},
+      JsonObject{{"nested", JsonArray{Json(), u8"森", JsonObject{}}}}};
+  Json input = JsonObject{{"dense", dense}, {"sparse", JsonArray{"head", Json(), "tail"}}};
+  auto result = context.invokePath<Json>("check", input);
+  EXPECT_EQ(result.get("value"), input);
+  EXPECT_EQ(result.get("sequential"), dense);
+  EXPECT_TRUE(result.getBool("sameRawLength"));
+  Json expected = JsonObject{{"1", "number"}, {"stringKey", "text"}};
+  EXPECT_EQ(result.get("mixed"), expected);
+}
+
 TEST(LuaJsonTest, ChunkBoundaries) {
   auto engine = LuaEngine::create();
   auto context = engine->createContext();

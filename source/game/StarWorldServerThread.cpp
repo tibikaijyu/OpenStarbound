@@ -1,4 +1,5 @@
 #include "StarWorldServerThread.hpp"
+#include "StarPerformanceTelemetry.hpp"
 #include "StarTickRateMonitor.hpp"
 #include "StarNpc.hpp"
 #include "StarRoot.hpp"
@@ -224,13 +225,17 @@ void WorldServerThread::run() {
     TickRateApproacher tickApproacher(1.0f / ServerGlobalTimestep, updateMeasureWindow);
     double fidelityScore = 0.0;
     WorldServerFidelity automaticFidelity = WorldServerFidelity::Medium;
+    std::uint64_t traceTick = 0;
 
     while (!m_stop && !m_errorOccurred) {
       auto fidelity = lockedFidelity.value(automaticFidelity);
       LogMap::set(strf("server_{}_fidelity", m_worldId), WorldServerFidelityNames.getRight(fidelity));
       LogMap::set(strf("server_{}_update", m_worldId), strf("{:4.2f}Hz", tickApproacher.rate()));
 
+      auto const tracing = PerformanceTelemetry::enabled();
+      auto const begin = tracing ? PerformanceTelemetry::now() : 0;
       update(fidelity);
+      auto const cost = tracing ? PerformanceTelemetry::now() - begin : 0;
       tickApproacher.setTargetTickRate(1.0f / ServerGlobalTimestep);
       tickApproacher.tick();
 
@@ -240,6 +245,8 @@ void WorldServerThread::run() {
       }
 
       double spareTime = tickApproacher.spareTime();
+      if (tracing)
+        PerformanceTelemetry::recordWorldTick(++traceTick, begin, cost, max(0.0, -spareTime) * 1000, (int)fidelity);
       fidelityScore += spareTime;
 
       if (fidelityScore <= fidelityDecrementScore) {

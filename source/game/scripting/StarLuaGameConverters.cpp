@@ -485,7 +485,8 @@ Maybe<Drawable> LuaConverter<Drawable>::to(LuaEngine&, LuaValue const& v) {
     else if (auto poly = table->get<Maybe<PolyF>>("poly"))
       drawable = Drawable::makePoly(poly.take(), color);
     else if (auto image = table->get<Maybe<String>>("image"))
-      drawable = Drawable::makeImage(image.take(), 1.0f, table->get<Maybe<bool>>("centered").value(true), Vec2F(), color);
+      drawable = Drawable::makeImage(AssetPath::splitCached(*image), 1.0f,
+          table->get<Maybe<bool>>("centered").value(true), Vec2F(), color);
     else
       return {}; // throw LuaAnimationComponentException("Drawable table must have 'line', 'poly', or 'image'");
 

@@ -24,6 +24,8 @@ namespace Star {
   
 struct AssetPath {
   static AssetPath split(String const& path);
+  // Reuses short, directive-bearing paths on the calling thread.
+  static AssetPath splitCached(String const& path);
   static String join(AssetPath const& path);
 
   // Get / modify sub-path directly on a joined path string

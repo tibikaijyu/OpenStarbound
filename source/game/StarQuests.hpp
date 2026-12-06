@@ -32,6 +32,11 @@ enum class QuestState {
 };
 extern EnumMap<QuestState> const QuestStateNames;
 
+struct QuestIndexRevisions {
+  uint64_t membership = 0;
+  uint64_t activeLog = 0;
+};
+
 class Quest {
 public:
   Quest(QuestArcDescriptor const& questArc, size_t arcPos, Player* player);
@@ -129,6 +134,8 @@ public:
   bool hideCrossServer() const;
 
 private:
+  friend class QuestManager;
+
   struct DisplayParameters {
     bool ephemeral;
     bool showInLog;
@@ -140,6 +147,8 @@ private:
   };
 
   void setState(QuestState state);
+  void invalidateQuestIndex();
+  void invalidateQuestLog();
 
   void initScript();
   void uninitScript();
@@ -157,6 +166,7 @@ private:
   QuestState m_state;
   bool m_inited;
   bool m_showDialog;
+  weak_ptr<QuestIndexRevisions> m_indexRevisions;
 
   QuestArcDescriptor m_arc;
   size_t m_arcPos;

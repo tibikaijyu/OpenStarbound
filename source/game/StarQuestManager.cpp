@@ -1,4 +1,5 @@
 #include "StarQuestManager.hpp"
+#include "StarPerformanceTelemetry.hpp"
 #include "StarRoot.hpp"
 #include "StarPlayer.hpp"
 #include "StarPlayerInventory.hpp"
@@ -45,21 +46,17 @@ StringMap<QuestPtr> readQuests(Json const& json) {
   return result;
 }
 
-function<bool (QuestPtr const&)> questFilter(QuestState state) {
-  return [state](QuestPtr const& quest) {
-      return quest->state() == state;
-    };
-}
-
 void QuestManager::diskLoad(Json const& quests) {
   m_quests = readQuests(quests.get("quests", JsonObject{}));
+  for (auto const& entry : m_quests)
+    entry.second->m_indexRevisions = m_indexRevisions;
+  ++m_indexRevisions->membership;
+  ++m_indexRevisions->activeLog;
   m_trackedQuestId = quests.optString("currentQuest");
 }
 
 Json QuestManager::diskStore() {
   auto questPtrToJson = [](QuestPtr const& quest) { return quest->diskStore(); };
-
-  auto quests = m_quests.values();
 
   return JsonObject{
       {"quests", jsonFromMapV<StringMap<QuestPtr>>(m_quests, questPtrToJson)},
@@ -124,8 +121,42 @@ bool QuestManager::canStart(QuestArcDescriptor const& questArc) const {
 
 void QuestManager::offer(QuestPtr const& quest) {
   m_quests[quest->questId()] = quest;
+  quest->m_indexRevisions = m_indexRevisions;
+  ++m_indexRevisions->membership;
+  ++m_indexRevisions->activeLog;
   quest->init(m_player, m_world, m_client);
   quest->offer();
+}
+
+QuestManager::QuestIndex const& QuestManager::questIndex() const {
+  if (m_index && m_index->revision == m_indexRevisions->membership)
+    return *m_index;
+
+  PerformanceTelemetry::Scope trace("cpu.quest.index.rebuild");
+  QuestIndex result{};
+  result.revision = m_indexRevisions->membership;
+  for (auto const& entry : m_quests) {
+    auto const& quest = entry.second;
+    auto state = quest->state();
+    bool finished = state == QuestState::Complete || state == QuestState::Failed;
+    if (state == QuestState::New || (finished && quest->ephemeral() && !quest->showDialog()))
+      result.expired.emplace_back(entry.first, quest);
+
+    if (state == QuestState::Offer)
+      result.offers.append(quest);
+    if (state == QuestState::Active)
+      result.active.append(quest);
+    if (state == QuestState::Complete && quest->showDialog())
+      result.completeDialogs.append(quest);
+    if (state == QuestState::Failed && quest->showDialog())
+      result.failedDialogs.append(quest);
+
+    // A state transition invokes Lua before it finishes tearing down the VM.
+    if (quest->m_inited || state == QuestState::Offer || state == QuestState::Active)
+      result.scriptQuests.append(quest);
+  }
+  m_index = std::move(result);
+  return *m_index;
 }
 
 StringMap<QuestPtr> QuestManager::quests() const {
@@ -203,33 +234,33 @@ bool QuestManager::canTurnIn(String const& questId) const {
 }
 
 Maybe<QuestPtr> QuestManager::getFirstNewQuest() {
-  for (auto& q : m_quests) {
-    if (questValidOnServer(q.second) && q.second->state() == QuestState::Offer)
-      return q.second;
+  for (auto const& quest : questIndex().offers) {
+    if (questValidOnServer(quest))
+      return quest;
   }
   return {};
 }
 
 Maybe<QuestPtr> QuestManager::getFirstCompletableQuest() {
-  for (auto& q : m_quests) {
-    if (questValidOnServer(q.second) && q.second->state() == QuestState::Complete && q.second->showDialog())
-      return q.second;
+  for (auto const& quest : questIndex().completeDialogs) {
+    if (questValidOnServer(quest))
+      return quest;
   }
   return {};
 }
 
 Maybe<QuestPtr> QuestManager::getFirstFailableQuest() {
-  for (auto& q : m_quests) {
-    if (questValidOnServer(q.second) && q.second->state() == QuestState::Failed && q.second->showDialog())
-      return q.second;
+  for (auto const& quest : questIndex().failedDialogs) {
+    if (questValidOnServer(quest))
+      return quest;
   }
   return {};
 }
 
 Maybe<QuestPtr> QuestManager::getFirstMainQuest() {
-  for (auto& q : m_quests) {
-    if (questValidOnServer(q.second) && q.second->state() == QuestState::Active && q.second->mainQuest())
-      return q.second;
+  for (auto const& quest : questIndex().active) {
+    if (questValidOnServer(quest) && quest->mainQuest())
+      return quest;
   }
   return {};
 }
@@ -246,13 +277,36 @@ void sortQuests(List<QuestPtr>& quests) {
       });
 }
 
+QuestManager::ActiveQuestLog const& QuestManager::activeQuestLog() const {
+  auto clientContext = m_player->clientContext();
+  Maybe<Uuid> serverUuid;
+  if (clientContext)
+    serverUuid = clientContext->serverUuid();
+  if (m_activeQuestLog && m_activeQuestLog->revision == m_indexRevisions->activeLog
+      && m_activeQuestLog->serverUuid == serverUuid)
+    return *m_activeQuestLog;
+
+  PerformanceTelemetry::Scope trace("cpu.quest.active_log.rebuild");
+  ActiveQuestLog result{};
+  result.revision = m_indexRevisions->activeLog;
+  result.serverUuid = serverUuid;
+  // Preserve journal ordering when quests share both the timestamp and template.
+  for (auto const& entry : serverQuests()) {
+    auto const& quest = entry.second;
+    if (quest->state() == QuestState::Active && quest->showInLog())
+      result.quests.append(quest);
+  }
+  sortQuests(result.quests);
+  for (auto const& quest : result.quests) {
+    if (auto worldId = quest->worldId())
+      result.lastQuestByWorld.set(*worldId, quest);
+  }
+  m_activeQuestLog = std::move(result);
+  return *m_activeQuestLog;
+}
+
 List<QuestPtr> QuestManager::listActiveQuests() const {
-  List<QuestPtr> result = serverQuests().values();
-  result.filter([&](QuestPtr quest) {
-      return quest->state() == QuestState::Active && quest->showInLog();
-    });
-  sortQuests(result);
-  return result;
+  return activeQuestLog().quests;
 }
 
 List<QuestPtr> QuestManager::listCompletedQuests() const {
@@ -339,13 +393,11 @@ Maybe<QuestIndicator> QuestManager::getQuestIndicator(EntityPtr const& entity) c
     return QuestIndicator{indicatorImage, indicatorPos};
   }
 
-  for (auto& pair : m_quests) {
-    if (pair.second->state() == QuestState::Active) {
-      if (auto indicatorImage = pair.second->customIndicator(entity)) {
-        if (questGiver)
-          indicatorPos = questGiver->questIndicatorPosition();
-        return QuestIndicator{ *indicatorImage, indicatorPos };
-      }
+  for (auto const& quest : questIndex().active) {
+    if (auto indicatorImage = quest->customIndicator(entity)) {
+      if (questGiver)
+        indicatorPos = questGiver->questIndicatorPosition();
+      return QuestIndicator{ *indicatorImage, indicatorPos };
     }
   }
 
@@ -354,23 +406,26 @@ Maybe<QuestIndicator> QuestManager::getQuestIndicator(EntityPtr const& entity) c
 
 StringSet QuestManager::interestingObjects() {
   StringSet result;
-  m_quests.values().exec([&result](QuestPtr const& quest) {
+  auto scriptQuests = questIndex().scriptQuests;
+  for (auto const& quest : scriptQuests) {
     if (auto resp = quest->receiveMessage("interestingObjects", true, JsonArray()))
       if (resp->is<Json>())
         result.addAll(jsonToStringSet(resp->get<Json>()));
-  });
+  }
   return result;
 }
 
 Maybe<ChainableJsonMessageResponse> QuestManager::receiveMessage(String const& message, bool localMessage, JsonArray const& args) {
   starAssert(m_world);
   Maybe<ChainableJsonMessageResponse> result;
-  m_quests.values().exec([&result, message, localMessage, args](
-      QuestPtr const& quest) { result = result.orMaybe(quest->receiveMessage(message, localMessage, args)); });
+  auto scriptQuests = questIndex().scriptQuests;
+  for (auto const& quest : scriptQuests)
+    result = result.orMaybe(quest->receiveMessage(message, localMessage, args));
   return result;
 }
 
 void QuestManager::update(float dt) {
+  PerformanceTelemetry::Scope trace("cpu.quest.update");
   startInitialQuests();
 
   if (m_trackedQuestId && !isActive(*m_trackedQuestId))
@@ -390,30 +445,24 @@ void QuestManager::update(float dt) {
     auto trackedWorld = currentQuest().sequence([](QuestPtr q) { return q->worldId(); });
     if (!trackedWorld || playerWorldId != *trackedWorld) {
       // the currently tracked quest is not on this world, track another quest on this world
-      for (auto quest : listActiveQuests()) {
-        if (auto questWorld = quest->worldId()) {
-          if (playerWorldId == *questWorld)
-            m_onWorldQuestId = quest->questId();  
-        }
-      }
+      if (auto quest = activeQuestLog().lastQuestByWorld.maybe(playerWorldId))
+        m_onWorldQuestId = (*quest)->questId();
     }
   }
 
-  List<String> expiredQuests;
-  for (auto& entry : m_quests) {
-    auto quest = entry.second;
-    QuestState state = quest->state();
-    bool finished = state == QuestState::Complete || state == QuestState::Failed;
-    if (state == QuestState::New || (finished && quest->ephemeral() && !quest->showDialog())) {
-      quest->uninit();
-      expiredQuests.append(entry.first);
-    }
+  auto expiredQuests = questIndex().expired;
+  for (auto const& entry : expiredQuests)
+    entry.second->uninit();
+  if (!expiredQuests.empty()) {
+    for (auto const& entry : expiredQuests)
+      m_quests.remove(entry.first);
+    ++m_indexRevisions->membership;
+    ++m_indexRevisions->activeLog;
   }
 
-  for (auto& questId : expiredQuests)
-    m_quests.remove(questId);
-
-  for (auto& q : m_quests.values()) {
+  // Lua can add, replace or finish quests during an update. Iterate a snapshot.
+  auto scriptQuests = questIndex().scriptQuests;
+  for (auto const& q : scriptQuests) {
     if (questValidOnServer(q))
       q->update(dt);
   }

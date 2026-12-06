@@ -16,6 +16,8 @@
 #include "StarWarping.hpp"
 #include "StarRpcPromise.hpp"
 
+#include <array>
+
 namespace Star {
 
 STAR_CLASS(Player);
@@ -358,7 +360,12 @@ private:
   // Returns nothing if the processing defined by the given configuration entry
   // should not run this tick, if it should run this tick, returns the number
   // of ticks since the last run.
-  Maybe<unsigned> shouldRunThisStep(String const& timingConfiguration);
+  friend class WorldServerFidelityTest;
+
+  enum class StepTiming : size_t {
+    Wiring, Liquid, FallingBlocks, BlockDamage, StorageTick, StorageGenerate, Environment, Count
+  };
+  Maybe<unsigned> shouldRunThisStep(StepTiming step);
 
   TileModificationList doApplyTileModifications(TileModificationList const& modificationList, bool allowEntityOverlap, bool ignoreTileProtection = false, bool updateNeighbors = true);
 
@@ -412,6 +419,8 @@ private:
   WorldStoragePtr m_worldStorage;
   WorldServerFidelity m_fidelity;
   Json m_fidelityConfig;
+  std::array<Maybe<Vec2U>, size_t(StepTiming::Count)> m_stepTimings;
+  Maybe<Vec2I> m_playerActiveRegionPad;
 
   HashSet<Vec2I> m_damagedBlocks;
   DamageManagerPtr m_damageManager;

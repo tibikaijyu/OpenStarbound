@@ -1,4 +1,5 @@
 #include "StarNetPacketSocket.hpp"
+#include "StarPerformanceTelemetry.hpp"
 #include "StarIterator.hpp"
 #include "StarCompression.hpp"
 #include "StarLogging.hpp"
@@ -147,6 +148,7 @@ void TcpPacketSocket::close() {
 }
 
 void TcpPacketSocket::sendPackets(List<PacketPtr> packets) {
+  PerformanceTelemetry::Scope trace("network.tcp.encode");
   auto it = makeSMutableIterator(packets);
   if (compressionStreamEnabled()) {
     DataStreamBuffer outBuffer;
@@ -203,6 +205,7 @@ void TcpPacketSocket::sendPackets(List<PacketPtr> packets) {
 }
 
 List<PacketPtr> TcpPacketSocket::receivePackets() {
+  PerformanceTelemetry::Scope trace("network.tcp.decode");
   // How large can uncompressed packets be
   // this limit is now also used during decompression
   uint64_t const PacketSizeLimit = 64 << 20;
@@ -273,9 +276,12 @@ bool TcpPacketSocket::sentPacketsPending() const {
 }
 
 bool TcpPacketSocket::writeData() {
+  PerformanceTelemetry::Scope trace("network.tcp.write");
   if (!isOpen())
     return false;
 
+  auto const tracing = PerformanceTelemetry::enabled();
+  size_t transferredBytes = 0;
   bool dataSent = false;
   try {
     if (!m_outputBuffer.empty() || !m_compressedOutputBuffer.empty()) {
@@ -288,6 +294,8 @@ bool TcpPacketSocket::writeData() {
           size_t written = m_socket->send(m_compressedOutputBuffer.ptr(), m_compressedOutputBuffer.size());
           if (written == 0)
             break;
+          if (tracing)
+            transferredBytes += written;
           dataSent = true;
           m_compressedOutputBuffer.trimLeft(written);
           m_outgoingStats.mix(written);
@@ -297,6 +305,8 @@ bool TcpPacketSocket::writeData() {
           size_t written = m_socket->send(m_outputBuffer.ptr(), m_outputBuffer.size());
           if (written == 0)
             break;
+          if (tracing)
+            transferredBytes += written;
           dataSent = true;
           m_outputBuffer.trimLeft(written);
         } while (!m_outputBuffer.empty());
@@ -308,10 +318,16 @@ bool TcpPacketSocket::writeData() {
     Logger::warn("I/O error in TcpPacketSocket::writeData: {}", outputException(e, false));
     m_socket->shutdown();
   }
+  if (transferredBytes)
+    PerformanceTelemetry::recordTcpTransfer(m_performanceConnectionId, true, transferredBytes,
+        m_outputBuffer.size() + m_compressedOutputBuffer.size());
   return dataSent;
 }
 
 bool TcpPacketSocket::readData() {
+  PerformanceTelemetry::Scope trace("network.tcp.read");
+  auto const tracing = PerformanceTelemetry::enabled();
+  size_t transferredBytes = 0;
   bool dataReceived = false;
   try {
     char readBuffer[1024];
@@ -319,6 +335,8 @@ bool TcpPacketSocket::readData() {
       size_t readAmount = m_socket->receive(readBuffer, 1024);
       if (readAmount == 0)
         break;
+      if (tracing)
+        transferredBytes += readAmount;
       dataReceived = true;
       if (compressionStreamEnabled()) {
         m_incomingStats.mix(readAmount);
@@ -333,6 +351,8 @@ bool TcpPacketSocket::readData() {
     Logger::warn("I/O error in TcpPacketSocket::receiveData: {}", outputException(e, false));
     m_socket->shutdown();
   }
+  if (transferredBytes)
+    PerformanceTelemetry::recordTcpTransfer(m_performanceConnectionId, false, transferredBytes, m_inputBuffer.size());
   return dataReceived;
 }
 
@@ -359,6 +379,7 @@ void P2PPacketSocket::close() {
 }
 
 void P2PPacketSocket::sendPackets(List<PacketPtr> packets) {
+  PerformanceTelemetry::Scope trace("network.p2p.encode");
   auto it = makeSMutableIterator(packets);
 
   if (compressionStreamEnabled()) {
@@ -416,6 +437,7 @@ void P2PPacketSocket::sendPackets(List<PacketPtr> packets) {
 }
 
 List<PacketPtr> P2PPacketSocket::receivePackets() {
+  PerformanceTelemetry::Scope trace("network.p2p.decode");
   List<PacketPtr> packets;
   try {
     for (auto& inputMessage : take(m_inputMessages)) {

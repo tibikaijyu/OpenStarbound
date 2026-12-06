@@ -1,4 +1,5 @@
 #include "StarWorldStorage.hpp"
+#include "StarPerformanceTelemetry.hpp"
 #include "StarFile.hpp"
 #include "StarCompression.hpp"
 #include "StarJsonExtra.hpp"
@@ -392,10 +393,17 @@ void WorldStorage::unloadAll(bool force) {
 }
 
 void WorldStorage::sync() {
+  PerformanceTelemetry::Scope trace("save.world.sync");
   try {
-    for (auto const& pair : m_sectorMetadata)
-      syncSector(pair.first);
-    m_db.commit();
+    {
+      PerformanceTelemetry::Scope sectors("save.world.sectors");
+      for (auto const& pair : m_sectorMetadata)
+        syncSector(pair.first);
+    }
+    {
+      PerformanceTelemetry::Scope commit("save.world.commit");
+      m_db.commit();
+    }
   } catch (std::exception const& e) {
     m_db.rollback();
     m_db.close();
