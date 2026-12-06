@@ -46,6 +46,10 @@ public:
   bool autoCommit() const;
   void setAutoCommit(bool autoCommit);
 
+  // Keep the currently published tree and free list readable until commit
+  // publishes a new root. Set this before opening the database.
+  void setPreserveCommittedRoot(bool enabled);
+
   IODevicePtr ioDevice() const;
   void setIODevice(IODevicePtr device);
 
@@ -251,6 +255,7 @@ private:
   void writeRoot();
   void readRoot();
   void doCommit();
+  void stageCheckpointFreeList();
   void commitWrites();
   bool tryFlatten();
   bool flattenVisitor(BTreeImpl::Index& index, BlockIndex& count);
@@ -272,6 +277,7 @@ private:
   uint32_t m_keySize;
 
   bool m_autoCommit;
+  bool m_preserveCommittedRoot = false;
 
   // Reading values can mutate the index cache, so the index cache is kept
   // using a different lock.  It is only necessary to acquire this lock when
@@ -290,6 +296,10 @@ private:
   // Blocks that can be freely allocated and written to without violating
   // atomic consistency.
   Set<BlockIndex> m_availableBlocks;
+
+  // These blocks are still reachable from the published checkpoint. They can
+  // be listed as free in the new root but cannot store data for this commit.
+  Set<BlockIndex> m_retiredBlocks;
 
   // Blocks that have been written in uncommitted portions of the tree.
   Set<BlockIndex> m_uncommitted;

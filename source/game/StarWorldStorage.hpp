@@ -7,6 +7,7 @@
 #include "StarWorldTiles.hpp"
 #include "StarRpcPromise.hpp"
 #include "StarBiomePlacement.hpp"
+#include "StarPerformanceScheduler.hpp"
 
 namespace Star {
 
@@ -167,6 +168,8 @@ public:
   // unloads all sectors)
   void unloadAll(bool force = false);
 
+  void prepareSaveCompression();
+
   // Sync all active sectors without unloading them, and commits the underlying
   // database.
   void sync();
@@ -268,7 +271,10 @@ private:
   bool unloadSectorToLevel(Sector const& sector, SectorLoadLevel targetLoadLevel, bool force = false);
 
   // Sync this sector to disk without unloading it.
-  void syncSector(Sector const& sector);
+  void syncSector(Sector const& sector, bool usePreparedTiles = false);
+  void retireSavePreparation();
+  static ByteArray serializeTileSector(TileArray const& tiles, SectorGenerationLevel level, VersionNumber version);
+  ByteArray compressTileWrite(Sector const& sector, ByteArray raw, bool usePreparedTiles);
 
   // Returns the sectors within WorldSectorSize of the given sector.  This is
   // *not exactly the same* as the surrounding 9 sectors in a square pattern,
@@ -299,6 +305,15 @@ private:
 
   StableHashMap<Sector, SectorMetadata> m_sectorMetadata;
   OrderedHashMap<Sector, float> m_generationQueue;
+  struct PreparedTileWrite {
+    PerformanceScheduler::Key key;
+    shared_ptr<ByteArray const> raw;
+  };
+  shared_ptr<PerformanceScheduler> m_saveScheduler;
+  HashMap<Sector, PreparedTileWrite> m_preparedTileWrites;
+  uint64_t m_saveEpoch = 0;
+  uint64_t m_saveSequence = 1;
+  uint32_t m_saveOrder = 0;
   BTreeDatabase m_db;
 };
 

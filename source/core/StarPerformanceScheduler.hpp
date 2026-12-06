@@ -13,7 +13,7 @@ namespace Star {
 
 class PerformanceScheduler {
 public:
-  enum class Kind { Terrain, PathQuery };
+  enum class Kind { Terrain, PathQuery, WorldSave };
   enum class Priority { Background, Streaming, Visible, Critical };
   enum class Submission { Accepted, Full, Contended, Closed, Invalid };
   enum class Status { Complete, Cancelled, Failed };

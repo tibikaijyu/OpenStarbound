@@ -2489,6 +2489,10 @@ void WorldServer::updateDamage(float dt) {
   }
 }
 
+void WorldServer::prepareSaveCompression() {
+  m_worldStorage->prepareSaveCompression();
+}
+
 void WorldServer::sync() {
   writeMetadata();
   m_worldStorage->sync();

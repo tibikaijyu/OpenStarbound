@@ -5,6 +5,7 @@
 #include "StarRoot.hpp"
 #include "StarLogging.hpp"
 #include "StarAssets.hpp"
+#include "StarConfiguration.hpp"
 #include "StarPlayer.hpp"
 
 namespace Star {
@@ -220,6 +221,7 @@ void WorldServerThread::run() {
       lockedFidelity = WorldServerFidelityNames.getLeft(serverFidelityMode);
 
     double storageInterval = root.assets()->json("/universe_server.config:worldStorageInterval").toDouble() / 1000.0;
+    bool prepareSaves = root.configuration()->getPath("performance.multiplayer.prepareSaves", false).toBool();
     Timer storageTimer = Timer::withTime(storageInterval);
 
     TickRateApproacher tickApproacher(1.0f / ServerGlobalTimestep, updateMeasureWindow);
@@ -242,6 +244,9 @@ void WorldServerThread::run() {
       if (storageTimer.timeUp()) {
         sync();
         storageTimer.restart(storageInterval);
+      } else if (prepareSaves && storageTimer.timeLeft() <= 0.5) {
+        RecursiveMutexLocker locker(m_mutex);
+        m_worldServer->prepareSaveCompression();
       }
 
       double spareTime = tickApproacher.spareTime();

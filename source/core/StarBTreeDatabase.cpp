@@ -84,6 +84,12 @@ void BTreeDatabase::setAutoCommit(bool autoCommit) {
     doCommit();
 }
 
+void BTreeDatabase::setPreserveCommittedRoot(bool enabled) {
+  WriteLocker writeLocker(m_lock);
+  checkIfOpen("setPreserveCommittedRoot", false);
+  m_preserveCommittedRoot = enabled;
+}
+
 IODevicePtr BTreeDatabase::ioDevice() const {
   ReadLocker readLocker(m_lock);
   return m_device;
@@ -293,6 +299,7 @@ void BTreeDatabase::rollback() {
   WriteLocker writeLocker(m_lock);
 
   m_availableBlocks.clear();
+  m_retiredBlocks.clear();
   m_indexCache.clear();
   m_uncommittedWrites.clear();
   m_uncommitted.clear();
@@ -306,7 +313,7 @@ void BTreeDatabase::rollback() {
 void BTreeDatabase::close(bool closeDevice) {
   WriteLocker writeLocker(m_lock);
   if (m_open) {
-    if (!tryFlatten())
+    if (m_preserveCommittedRoot || !tryFlatten())
       doCommit();
 
     m_indexCache.clear();
@@ -1001,12 +1008,16 @@ auto BTreeDatabase::leafTailBlocks(BlockIndex leafPointer) -> List<BlockIndex> {
 }
 
 void BTreeDatabase::freeBlock(BlockIndex b) {
-  if (m_uncommitted.contains(b))
+  bool isUncommitted = m_uncommitted.contains(b);
+  if (isUncommitted)
     m_uncommitted.remove(b);
   if (m_uncommittedWrites.contains(b))
     m_uncommittedWrites.remove(b);
 
-  m_availableBlocks.add(b);
+  if (m_preserveCommittedRoot && !isUncommitted)
+    m_retiredBlocks.add(b);
+  else
+    m_availableBlocks.add(b);
 }
 
 auto BTreeDatabase::reserveBlock() -> BlockIndex {
@@ -1017,7 +1028,10 @@ auto BTreeDatabase::reserveBlock() -> BlockIndex {
       FreeIndexBlock indexBlock = readFreeIndexBlock(m_headFreeIndexBlock);
       for (auto const& b : indexBlock.freeBlocks)
         m_availableBlocks.add(b);
-      m_availableBlocks.add(m_headFreeIndexBlock);
+      if (m_preserveCommittedRoot)
+        m_retiredBlocks.add(m_headFreeIndexBlock);
+      else
+        m_availableBlocks.add(m_headFreeIndexBlock);
       m_headFreeIndexBlock = indexBlock.nextFreeBlock;
     }
 
@@ -1075,10 +1089,12 @@ void BTreeDatabase::readRoot() {
 }
 
 void BTreeDatabase::doCommit() {
-  if (m_availableBlocks.empty() && m_uncommitted.empty())
+  if (m_availableBlocks.empty() && m_uncommitted.empty() && m_retiredBlocks.empty())
     return;
 
-  if (!m_availableBlocks.empty()) {
+  if (m_preserveCommittedRoot) {
+    stageCheckpointFreeList();
+  } else if (!m_availableBlocks.empty()) {
     // First, read the existing head FreeIndexBlock, if it exists
     FreeIndexBlock indexBlock = FreeIndexBlock{InvalidBlockIndex, {}};
 
@@ -1125,6 +1141,21 @@ void BTreeDatabase::doCommit() {
   commitWrites(); 
   writeRoot();
   m_uncommitted.clear();
+}
+
+void BTreeDatabase::stageCheckpointFreeList() {
+  // Prefix the remaining published free-list chain with new blocks. Nothing
+  // reachable from the old root is reused before the root selector is written.
+  while (!m_availableBlocks.empty() || !m_retiredBlocks.empty()) {
+    BlockIndex head = m_availableBlocks.empty() ? makeEndBlock() : m_availableBlocks.takeFirst();
+    FreeIndexBlock index{m_headFreeIndexBlock, {}};
+    while (index.freeBlocks.size() < maxFreeIndexLength() && !m_availableBlocks.empty())
+      index.freeBlocks.append(m_availableBlocks.takeFirst());
+    while (index.freeBlocks.size() < maxFreeIndexLength() && !m_retiredBlocks.empty())
+      index.freeBlocks.append(m_retiredBlocks.takeFirst());
+    writeFreeIndexBlock(head, std::move(index));
+    m_headFreeIndexBlock = head;
+  }
 }
 
 void BTreeDatabase::commitWrites() {

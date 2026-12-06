@@ -255,6 +255,7 @@ public:
   void setPropertyListener(String const& propertyName, WorldPropertyListener listener);
 
   // Write all active sectors to disk without unloading them
+  void prepareSaveCompression();
   void sync();
   // Unload all sectors
   void unloadAll(bool force = false);

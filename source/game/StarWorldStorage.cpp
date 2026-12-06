@@ -15,6 +15,12 @@
 
 namespace Star {
 
+namespace {
+std::atomic<uint64_t> NextSaveWorld{uint64_t(1) << 61};
+constexpr size_t PreparedSectorsPerSave = 12;
+constexpr size_t MaxPreparedTileBytes = 256 * 1024;
+}
+
 WorldChunks WorldStorage::getWorldChunksUpdate(WorldChunks const& oldChunks, WorldChunks const& newChunks) {
   WorldChunks update;
   for (auto const& p : oldChunks) {
@@ -94,6 +100,7 @@ WorldStorage::WorldStorage(WorldChunks const& chunks, WorldGeneratorFacadePtr co
 }
 
 WorldStorage::~WorldStorage() {
+  retireSavePreparation();
   if (m_db.isOpen()) {
     unloadAll(true);
     m_db.close();
@@ -392,19 +399,87 @@ void WorldStorage::unloadAll(bool force) {
   }
 }
 
+void WorldStorage::prepareSaveCompression() {
+  if (m_preparedTileWrites.size() >= PreparedSectorsPerSave)
+    return;
+  if (!m_saveScheduler) {
+    m_saveScheduler = Root::singleton().performanceScheduler();
+    m_saveEpoch = NextSaveWorld.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (!m_saveScheduler->workerCount())
+    return;
+
+  for (auto const& sector : m_sectorMetadata) {
+    if (sector.second.loadLevel < SectorLoadLevel::Tiles || m_preparedTileWrites.contains(sector.first))
+      continue;
+    auto const* tiles = m_tileArray->sectorArray(sector.first);
+    if (!tiles)
+      continue;
+
+    PerformanceTelemetry::Scope capture("save.world.prepare_tile_input");
+    auto bytes = serializeTileSector(*tiles, sector.second.generationLevel, ServerTile::CurrentSerializationVersion);
+    if (bytes.size() > MaxPreparedTileBytes)
+      continue;
+
+    auto raw = make_shared<ByteArray const>(std::move(bytes));
+    auto key = PerformanceScheduler::Key{m_saveEpoch, m_saveSequence, 0, 0, m_saveOrder++};
+    auto status = m_saveScheduler->submit({key, PerformanceScheduler::Kind::WorldSave,
+        PerformanceScheduler::Priority::Background, raw->size() * 3 + 1024, [raw](std::atomic<bool> const& cancelled) -> std::any {
+          if (cancelled)
+            return {};
+          PerformanceTelemetry::Scope compress("save.world.compress_tile_worker");
+          return compressData(*raw);
+        }});
+    if (status == PerformanceScheduler::Submission::Accepted)
+      m_preparedTileWrites.add(sector.first, PreparedTileWrite{key, std::move(raw)});
+    return; // Take at most one sector snapshot in this tick.
+  }
+}
+
+void WorldStorage::retireSavePreparation() {
+  if (m_saveScheduler) {
+    for (auto const& prepared : m_preparedTileWrites)
+      m_saveScheduler->discard(PerformanceScheduler::Kind::WorldSave, prepared.second.key);
+    m_preparedTileWrites.clear();
+    ++m_saveSequence;
+    m_saveOrder = 0;
+  }
+}
+
+ByteArray WorldStorage::compressTileWrite(Sector const& sector, ByteArray raw, bool usePreparedTiles) {
+  if (usePreparedTiles) {
+    if (auto prepared = m_preparedTileWrites.ptr(sector)) {
+      if (*prepared->raw == raw) {
+        if (auto compressed = m_saveScheduler->takeCompleted(PerformanceScheduler::Kind::WorldSave, prepared->key)) {
+          if (compressed->status == PerformanceScheduler::Status::Complete) {
+            PerformanceTelemetry::Scope reuse("save.world.reuse_tile_compression");
+            return std::any_cast<ByteArray>(std::move(compressed->result));
+          }
+        }
+      } else {
+        PerformanceTelemetry::Scope stale("save.world.tile_compression_stale");
+      }
+    }
+  }
+  PerformanceTelemetry::Scope fallback("save.world.compress_tile_owner");
+  return compressData(raw);
+}
+
 void WorldStorage::sync() {
   PerformanceTelemetry::Scope trace("save.world.sync");
   try {
     {
       PerformanceTelemetry::Scope sectors("save.world.sectors");
       for (auto const& pair : m_sectorMetadata)
-        syncSector(pair.first);
+        syncSector(pair.first, true);
     }
     {
       PerformanceTelemetry::Scope commit("save.world.commit");
       m_db.commit();
     }
+    retireSavePreparation();
   } catch (std::exception const& e) {
+    retireSavePreparation();
     m_db.rollback();
     m_db.close();
     throw WorldStorageException("WorldStorage exception during sync", e);
@@ -544,15 +619,19 @@ WorldStorage::TileSectorStore WorldStorage::readTileSector(ByteArray const& data
 }
 
 ByteArray WorldStorage::writeTileSector(TileSectorStore const& store) {
-  DataStreamBuffer ds;
-  ds.vuwrite(store.generationLevel);
-  ds.vuwrite(store.tileSerializationVersion);
   starAssert(store.tiles);
+  return compressData(serializeTileSector(*store.tiles, store.generationLevel, store.tileSerializationVersion));
+}
+
+ByteArray WorldStorage::serializeTileSector(TileArray const& tiles, SectorGenerationLevel level, VersionNumber version) {
+  DataStreamBuffer ds;
+  ds.vuwrite(level);
+  ds.vuwrite(version);
   for (size_t y = 0; y < WorldSectorSize; ++y) {
     for (size_t x = 0; x < WorldSectorSize; ++x)
-      (*store.tiles)(x, y).write(ds);
+      tiles(x, y).write(ds);
   }
-  return compressData(ds.takeData());
+  return ds.takeData();
 }
 
 ByteArray WorldStorage::uniqueIndexKey(String const& uniqueId) {
@@ -604,6 +683,7 @@ void WorldStorage::openDatabase(BTreeDatabase& db, IODevicePtr device) {
   db.setIODevice(std::move(device));
   db.setBlockSize(2048);
   db.setAutoCommit(false);
+  db.setPreserveCommittedRoot(true);
   db.open();
 
   if (db.contentIdentifier() != "World4" || db.keySize() != 5)
@@ -824,7 +904,7 @@ bool WorldStorage::unloadSectorToLevel(Sector const& sector, SectorLoadLevel tar
   return true;
 }
 
-void WorldStorage::syncSector(Sector const& sector) {
+void WorldStorage::syncSector(Sector const& sector, bool usePreparedTiles) {
   if (!m_tileArray->sectorValid(sector))
     return;
 
@@ -854,10 +934,10 @@ void WorldStorage::syncSector(Sector const& sector) {
   }
 
   if (metadata.loadLevel >= SectorLoadLevel::Tiles) {
-    TileSectorStore sectorStore;
-    sectorStore.tiles = m_tileArray->copySector(sector);
-    sectorStore.generationLevel = metadata.generationLevel;
-    m_db.insert(tileSectorKey(sector), writeTileSector(sectorStore));
+    auto const* tiles = m_tileArray->sectorArray(sector);
+    starAssert(tiles);
+    auto raw = serializeTileSector(*tiles, metadata.generationLevel, ServerTile::CurrentSerializationVersion);
+    m_db.insert(tileSectorKey(sector), compressTileWrite(sector, std::move(raw), usePreparedTiles));
   }
 }
 
