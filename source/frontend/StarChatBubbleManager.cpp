@@ -9,6 +9,7 @@
 #include "StarAssetTextureGroup.hpp"
 #include "StarImageMetadataDatabase.hpp"
 #include "StarGuiContext.hpp"
+#include "StarWorldPainter.hpp"
 
 namespace Star {
 
@@ -71,8 +72,8 @@ void ChatBubbleManager::setCamera(WorldCamera const& camera) {
   m_cachedInterfaceScale = m_guiContext->interfaceScale();
   if (m_camera.pixelRatio() != oldPixelRatio || m_cachedInterfaceScale != oldInterfaceScale) {
     List<ChatAction> actions;
-    m_bubbles.forEach([&actions](BubbleState<Bubble> const& state, Bubble& bubble) {
-        actions.append(SayChatAction{bubble.entity, bubble.text, state.idealDestination, bubble.config});
+    m_bubbles.forEach([&actions](BubbleState<Bubble> const&, Bubble& bubble) {
+        actions.append(SayChatAction{bubble.entity, bubble.text, bubble.position, bubble.config});
       });
     m_bubbles.clear();
     for (auto& portraitBubble : m_portraitBubbles)
@@ -94,7 +95,8 @@ void ChatBubbleManager::update(float dt, WorldClientPtr world) {
     if (auto entity = world->get<ChattyEntity>(bubble.entity)) {
       bubble.onscreen = m_camera.worldGeometry().rectIntersectsRect(
           m_camera.worldScreenRect(), entity->metaBoundBox().translated(entity->position()));
-      bubbleState.idealDestination = m_camera.worldToScreen(entity->mouthPosition() + m_bubbleOffset);
+      bubble.position = entity->mouthPosition();
+      bubbleState.idealDestination = m_camera.worldToScreen(bubble.position + m_bubbleOffset);
     }
   });
 
@@ -130,10 +132,10 @@ void ChatBubbleManager::update(float dt, WorldClientPtr world) {
   m_bubbles.update(dt);
 }
 
-uint8_t ChatBubbleManager::calcDistanceFadeAlpha(Vec2F bubbleScreenPosition, StoredFunctionPtr fadeFunction) const {
+uint8_t ChatBubbleManager::calcDistanceFadeAlpha(Vec2F bubbleScreenPosition, float screenWidth, StoredFunctionPtr fadeFunction) const {
   // first calculate bubble position as a factor, distance from center to edge
   // of screen (0.0-1.0)
-  float halfScreenwidth = m_camera.screenSize()[0] * 0.5f;
+  float halfScreenwidth = screenWidth * 0.5f;
   float distanceFactor = (fabsf(bubbleScreenPosition[0] - halfScreenwidth)) / halfScreenwidth;
 
   // that distance factor is divided by the max allowable distance
@@ -144,7 +146,12 @@ uint8_t ChatBubbleManager::calcDistanceFadeAlpha(Vec2F bubbleScreenPosition, Sto
   return clamp(alpha, 0, 255);
 }
 
-void ChatBubbleManager::render() {
+void ChatBubbleManager::clear() {
+  m_bubbles.clear();
+  m_portraitBubbles.clear();
+}
+
+void ChatBubbleManager::render(WorldPainter& painter) {
   if (m_bubbles.empty() && m_portraitBubbles.empty())
     return;
   if (!Root::singleton().configuration()->get("speechBubbles").toBool())
@@ -152,21 +159,24 @@ void ChatBubbleManager::render() {
 
   float pixelRatio = m_guiContext->interfaceScale();
 
-  m_bubbles.forEach([this, pixelRatio](BubbleState<Bubble> const& state, Bubble& bubble) {
+  float screenWidth = painter.camera().screenSize()[0];
+  m_bubbles.forEach([this, &painter, pixelRatio, screenWidth](BubbleState<Bubble> const& state, Bubble& bubble) {
       if (bubble.onscreen) {
-        int alpha = calcDistanceFadeAlpha(state.currentPosition, m_bubbleFadeFunction);
+        auto anchor = painter.projectEntityAnchor(bubble.entity, bubble.position + m_bubbleOffset);
+        auto position = anchor + (state.currentPosition - state.idealDestination);
+        int alpha = calcDistanceFadeAlpha(position, screenWidth, m_bubbleFadeFunction);
         if (alpha) {
           for (auto const& bubbleImage : bubble.backgroundImages)
-            drawBubbleImage(state.currentPosition, bubbleImage, pixelRatio, alpha);
+            drawBubbleImage(position, bubbleImage, pixelRatio, alpha);
           for (auto const& bubbleText : bubble.bubbleText)
-            drawBubbleText(state.currentPosition, bubbleText, pixelRatio, alpha, false);
+            drawBubbleText(position, bubbleText, pixelRatio, alpha, false);
         }
       }
     });
 
   for (auto portraitBubble : m_portraitBubbles) {
     if (portraitBubble.onscreen) {
-      Vec2F screenPos = m_camera.worldToScreen(portraitBubble.position + m_bubbleOffset);
+      Vec2F screenPos = painter.projectEntityAnchor(portraitBubble.entity, portraitBubble.position + m_bubbleOffset);
       int frame = 0;
       if (portraitBubble.age <= m_portraitChatterDuration)
         frame = int((portraitBubble.age / m_portraitChatterFramerate) * 2) % 2;
@@ -228,7 +238,8 @@ void ChatBubbleManager::addChatActions(List<ChatAction> chatActions, bool silent
       RectF boundBox = fold(backgroundImages, RectF::null(), [pos, pixelRatio, this](RectF const& boundBox, BubbleImage const& bubbleImage) {
           return boundBox.combined(bubbleImageRect(pos, bubbleImage, pixelRatio));
         });
-      Bubble bubble = {sayAction.entity, sayAction.text, sayAction.config, 0, std::move(backgroundImages), std::move(bubbleTexts), false};
+      Bubble bubble = {sayAction.entity, sayAction.text, sayAction.position, sayAction.config, 0,
+          std::move(backgroundImages), std::move(bubbleTexts), false};
       List<BubbleState<Bubble>> oldBubbles = m_bubbles.filtered([&sayAction](BubbleState<Bubble> const&, Bubble const& bubble) {
           return bubble.entity == sayAction.entity;
         });

@@ -6,6 +6,19 @@
 
 namespace Star {
 
+namespace Detail {
+inline int64_t ttlCacheAccessTime(int64_t timeSmear) {
+  auto const now = Time::monotonicMilliseconds();
+  if (timeSmear == 0)
+    return now;
+
+  // Cache lifetimes can depend on the render rate. Keep their jitter out of
+  // the shared gameplay random stream.
+  static thread_local RandomSource random(static_cast<uint64_t>(Time::monotonicTicks()));
+  return now + random.randInt(-timeSmear, timeSmear);
+}
+}
+
 template <typename LruCacheType>
 class TtlCacheBase {
 public:
@@ -146,7 +159,7 @@ template <typename LruCacheType>
 auto TtlCacheBase<LruCacheType>::ptr(Key const& key) -> Value * {
   if (auto p = m_cache.ptr(key)) {
     if (m_ttlUpdateEnabled)
-      p->first = Time::monotonicMilliseconds() + Random::randInt(-m_timeSmear, m_timeSmear);
+      p->first = Detail::ttlCacheAccessTime(m_timeSmear);
     return &p->second;
   }
   return nullptr;
@@ -154,7 +167,7 @@ auto TtlCacheBase<LruCacheType>::ptr(Key const& key) -> Value * {
 
 template <typename LruCacheType>
 void TtlCacheBase<LruCacheType>::set(Key const& key, Value value) {
-  m_cache.set(key, make_pair(Time::monotonicMilliseconds() + Random::randInt(-m_timeSmear, m_timeSmear), value));
+  m_cache.set(key, make_pair(Detail::ttlCacheAccessTime(m_timeSmear), value));
 }
 
 template <typename LruCacheType>
@@ -174,7 +187,7 @@ auto TtlCacheBase<LruCacheType>::get(Key const& key, Producer producer) -> Value
       return pair<int64_t, Value>(0, producer(key));
     });
   if (value.first == 0 || m_ttlUpdateEnabled)
-    value.first = Time::monotonicMilliseconds() + Random::randInt(-m_timeSmear, m_timeSmear);
+    value.first = Detail::ttlCacheAccessTime(m_timeSmear);
   return value.second;
 }
 

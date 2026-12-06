@@ -3,6 +3,8 @@
 #include "StarWorldClientState.hpp"
 #include "StarNetPackets.hpp"
 #include "StarWorldRenderData.hpp"
+#include "StarWorldLightingResults.hpp"
+#include "StarWorldLightingTiles.hpp"
 #include "StarAmbient.hpp"
 #include "StarCellularLighting.hpp"
 #include "StarWeather.hpp"
@@ -114,6 +116,8 @@ public:
 
   // Is this WorldClient properly initialized in a world
   bool inWorld() const;
+  uint64_t worldEpoch() const { return m_worldEpoch; }
+  void resetNetworkInterpolationClock() { m_interpolationTracker.resetClock(); }
   
   bool isHeadless() const;
   ClientSubWorldId subWorldId() const;
@@ -196,7 +200,7 @@ public:
 
   void collectLiquid(List<Vec2I> const& tilePositions, LiquidId liquidId);
 
-  bool waitForLighting(WorldRenderData* renderData = nullptr);
+  bool tryTakeLighting(WorldLightRenderData& renderData);
 
   typedef std::function<bool(PlayerPtr, StringView)> BroadcastCallback;
   BroadcastCallback& broadcastCallback();
@@ -241,8 +245,25 @@ private:
 
   typedef function<ClientTile const& (Vec2I)> ClientTileGetter;
 
-  void lightingTileGather();
-  void lightingCalc();
+  struct LightingRequest {
+    uint64_t generation;
+    RectI range;
+    WorldGeometry geometry;
+    Json parameters;
+    bool newLighting;
+    bool monochrome;
+    Vec3F environmentLight;
+    float undergroundLevel;
+    List<LightSource> lights;
+    List<std::pair<Vec2F, Vec3F>> particleLights;
+    shared_ptr<WorldLightingTiles::Snapshot const> snapshot;
+  };
+
+  void requestLighting(RectI const& range, List<LightSource> lights);
+  void stopLightingWorker();
+  void invalidateLighting();
+  void lightingTileGather(LightingRequest const& request);
+  void lightingCalc(LightingRequest const& request);
   void lightingMain();
 
   void initWorld(WorldStartPacket const& packet);
@@ -296,28 +317,22 @@ private:
   LuaRootPtr m_luaRoot;
 
   WorldGeometry m_geometry;
+  uint64_t m_worldEpoch = 0;
   uint64_t m_currentStep;
   double m_currentTime;
-  bool m_fullBright;
-  bool m_asyncLighting;
+  bool m_fullBright = false;
+  bool m_asyncLighting = false;
   CellularLightingCalculator m_lightingCalculator;
   mutable CellularLightIntensityCalculator m_lightIntensityCalculator;
   ThreadFunction<void> m_lightingThread;
   
-  Mutex m_lightingMutex;
+  Mutex m_lightingRequestMutex;
   ConditionVariable m_lightingCond;
-  atomic<bool> m_stopLightingThread;
-
-  Mutex m_lightMapPrepMutex;
-  Mutex m_lightMapMutex;
-
-  Lightmap m_pendingLightMap;
-  Lightmap m_lightMap;
-  List<LightSource> m_pendingLights;
-  List<std::pair<Vec2F, Vec3F>> m_pendingParticleLights;
-  RectI m_pendingLightRange;
-  atomic<bool> m_pendingLightReady;
-  Vec2I m_lightMinPosition;
+  bool m_stopLightingThread = false;
+  Maybe<LightingRequest> m_pendingLighting;
+  WorldLightingTiles m_lightingTiles;
+  WorldLightingResults m_lightingResults;
+  uint64_t m_lightingGeneration = 0;
   List<PreviewTile> m_previewTiles;
 
   SkyPtr m_sky;

@@ -157,6 +157,7 @@ public:
   virtual void renderLightSources(RenderCallback* renderer);
 
   EntityId entityId() const;
+  uint64_t renderGeneration() const { return m_renderGeneration; }
 
   EntityDamageTeam getTeam() const;
 
@@ -202,6 +203,7 @@ protected:
 
 private:
   EntityId m_entityId;
+  uint64_t m_renderGeneration = 0;
   Maybe<EntityMode> m_entityMode;
   bool m_persistent;
   bool m_keepAlive;

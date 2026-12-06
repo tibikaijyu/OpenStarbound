@@ -1,9 +1,11 @@
 #include "StarWorldPainter.hpp"
+#include "StarPerformanceTelemetry.hpp"
 #include "StarAnimation.hpp"
 #include "StarRoot.hpp"
 #include "StarConfiguration.hpp"
 #include "StarAssets.hpp"
 #include "StarJsonExtra.hpp"
+#include "StarRandom.hpp"
 
 namespace Star {
 
@@ -27,6 +29,8 @@ WorldPainter::WorldPainter() {
 
 void WorldPainter::renderInit(RendererPtr renderer) {
   m_assets = Root::singleton().assets();
+  m_light = {};
+  m_renderedWorldEpoch.reset();
 
   m_renderer = std::move(renderer);
   auto textureGroup = m_renderer->createTextureGroup(TextureGroupSize::Large);
@@ -42,75 +46,121 @@ void WorldPainter::setCameraPosition(WorldGeometry const& geometry, Vec2F const&
 }
 
 WorldCamera& WorldPainter::camera() {
+  if (m_renderCamera)
+    return *m_renderCamera;
   return m_camera;
+}
+
+Vec2F WorldPainter::projectEntityAnchor(EntityId entity, Vec2F position) {
+  if (auto offset = m_renderEntityOffsets.ptr(entity))
+    position += *offset;
+  return camera().worldToScreen(position);
+}
+
+void WorldPainter::setRenderView(RenderView view) {
+  m_renderView = std::move(view);
+  m_renderCamera = m_camera;
+  m_renderCamera->setScreenSize(m_renderer->screenSize());
+  if (m_renderView.cameraCenter)
+    m_renderCamera->setCenterWorldPosition(*m_renderView.cameraCenter, true);
+}
+
+void WorldPainter::clearRenderView() {
+  m_renderView = {};
+  m_renderCamera.reset();
+  m_renderEntityOffsets.clear();
 }
 
 void WorldPainter::update(float dt) {
   m_environmentPainter->update(dt);
 }
 
-void WorldPainter::render(WorldRenderData& renderData, function<bool()> lightWaiter) {
-  m_camera.setScreenSize(m_renderer->screenSize());
-  m_camera.setTargetPixelRatio(Root::singleton().configuration()->get("zoomLevel").toFloat());
+void WorldPainter::render(WorldRenderData const& renderData, Maybe<uint64_t> snapshotTick, function<bool(WorldLightRenderData&)> lightWaiter) {
+  camera().setScreenSize(m_renderer->screenSize());
+  camera().setTargetPixelRatio(Root::singleton().configuration()->get("zoomLevel").toFloat());
 
   m_assets = Root::singleton().assets();
 
-  m_tilePainter->setup(m_camera, renderData);
+  m_tilePainter->setup(camera(), renderData, snapshotTick);
 
   // Stars, Debris Fields, Sky, and Orbiters
 
   // Use a fixed pixel ratio for certain things.
-  float pixelRatioBasis = m_camera.screenSize()[1] / 1080.0f;
-  float starAndDebrisRatio = lerp(0.0625f, pixelRatioBasis * 2.0f, m_camera.pixelRatio());
-  float orbiterAndPlanetRatio = lerp(0.125f, pixelRatioBasis * 3.0f, m_camera.pixelRatio());
+  float pixelRatioBasis = camera().screenSize()[1] / 1080.0f;
+  float starAndDebrisRatio = lerp(0.0625f, pixelRatioBasis * 2.0f, camera().pixelRatio());
+  float orbiterAndPlanetRatio = lerp(0.125f, pixelRatioBasis * 3.0f, camera().pixelRatio());
 
-  m_environmentPainter->renderStars(starAndDebrisRatio, Vec2F(m_camera.screenSize()), renderData.skyRenderData);
-  m_environmentPainter->renderDebrisFields(starAndDebrisRatio, Vec2F(m_camera.screenSize()), renderData.skyRenderData);
+  m_environmentPainter->renderStars(starAndDebrisRatio, Vec2F(camera().screenSize()), renderData.skyRenderData);
+  m_environmentPainter->renderDebrisFields(starAndDebrisRatio, Vec2F(camera().screenSize()), renderData.skyRenderData);
   if (renderData.skyRenderData.type != SkyType::Atmosphereless)
-    m_environmentPainter->renderBackOrbiters(orbiterAndPlanetRatio, Vec2F(m_camera.screenSize()), renderData.skyRenderData);
-  m_environmentPainter->renderPlanetHorizon(orbiterAndPlanetRatio, Vec2F(m_camera.screenSize()), renderData.skyRenderData);
-  m_environmentPainter->renderSky(Vec2F(m_camera.screenSize()), renderData.skyRenderData);
-  m_environmentPainter->renderFrontOrbiters(orbiterAndPlanetRatio, Vec2F(m_camera.screenSize()), renderData.skyRenderData);
+    m_environmentPainter->renderBackOrbiters(orbiterAndPlanetRatio, Vec2F(camera().screenSize()), renderData.skyRenderData);
+  m_environmentPainter->renderPlanetHorizon(orbiterAndPlanetRatio, Vec2F(camera().screenSize()), renderData.skyRenderData);
+  m_environmentPainter->renderSky(Vec2F(camera().screenSize()), renderData.skyRenderData);
+  m_environmentPainter->renderFrontOrbiters(orbiterAndPlanetRatio, Vec2F(camera().screenSize()), renderData.skyRenderData);
   if (renderData.skyRenderData.type == SkyType::Atmosphereless)
-    m_environmentPainter->renderBackOrbiters(orbiterAndPlanetRatio, Vec2F(m_camera.screenSize()), renderData.skyRenderData);
+    m_environmentPainter->renderBackOrbiters(orbiterAndPlanetRatio, Vec2F(camera().screenSize()), renderData.skyRenderData);
 
   m_renderer->flush();
 
-  bool lightMapUpdated = lightWaiter ? lightWaiter() : false;
+  bool worldChanged = !m_renderedWorldEpoch || *m_renderedWorldEpoch != renderData.worldEpoch;
+  if (worldChanged || m_light.generation != renderData.lightingGeneration) {
+    m_light = {};
+    m_light.generation = renderData.lightingGeneration;
+    m_renderedWorldEpoch = renderData.worldEpoch;
+  }
 
-  m_renderer->setEffectParameter("lightMapEnabled", !renderData.isFullbright);
-  if (renderData.isFullbright) {
-    m_renderer->setTexture("lightMap", Image::filled(Vec2U(1, 1), { 255, 255, 255, 255 }, PixelFormat::RGB24));
+  bool lightMapUpdated = false;
+  if (lightWaiter && !renderData.isFullbright) {
+    PerformanceTelemetry::Scope trace("cpu.lighting.take");
+    lightMapUpdated = lightWaiter(m_light);
+  }
+
+  bool useLightMap = !renderData.isFullbright && !m_light.map.empty();
+  m_renderer->setEffectParameter("lightMapEnabled", useLightMap);
+  if (!useLightMap) {
     m_renderer->setEffectParameter("lightMapMultiplier", 1.0f);
   } else {
     if (lightMapUpdated) {
-      adjustLighting(renderData);
-      m_renderer->setTexture("lightMap", renderData.lightMap);
+      m_tilePainter->adjustLighting(renderData, m_light);
+      m_renderer->setTexture("lightMap", m_light.map);
     }
     m_renderer->setEffectParameter("lightMapMultiplier", m_assets->json("/rendering.config:lightMapMultiplier").toFloat());
-    m_renderer->setEffectParameter("lightMapScale", Vec2F::filled(TilePixels * m_camera.pixelRatio()));
-    m_renderer->setEffectParameter("lightMapOffset", m_camera.worldToScreen(Vec2F(renderData.lightMinPosition)));
+    m_renderer->setEffectParameter("lightMapScale", Vec2F::filled(TilePixels * camera().pixelRatio()));
+    m_renderer->setEffectParameter("lightMapOffset", camera().worldToScreen(Vec2F(m_light.minPosition)));
   }
 
   // Parallax layers
 
-  auto parallaxDelta = m_camera.worldGeometry().diff(m_camera.centerWorldPosition(), m_previousCameraCenter);
-  if (parallaxDelta.magnitude() > 10)
-    m_parallaxWorldPosition = m_camera.centerWorldPosition();
+  auto cameraCenter = camera().centerWorldPosition();
+  auto parallaxDelta = camera().worldGeometry().diff(cameraCenter, m_previousCameraCenter);
+  if (worldChanged || parallaxDelta.magnitude() > 10)
+    m_parallaxWorldPosition = cameraCenter;
   else
     m_parallaxWorldPosition += parallaxDelta;
-  m_previousCameraCenter = m_camera.centerWorldPosition();
-  m_parallaxWorldPosition[1] = m_camera.centerWorldPosition()[1];
+  m_previousCameraCenter = cameraCenter;
+  m_parallaxWorldPosition[1] = cameraCenter[1];
 
   if (!renderData.parallaxLayers.empty())
-    m_environmentPainter->renderParallaxLayers(m_parallaxWorldPosition, m_camera, renderData.parallaxLayers, renderData.skyRenderData);
+    m_environmentPainter->renderParallaxLayers(m_parallaxWorldPosition, camera(), renderData.parallaxLayers, renderData.skyRenderData);
 
   // Main world layers
 
-  Map<EntityRenderLayer, List<pair<EntityHighlightEffect, List<Drawable>>>> entityDrawables;
-  for (auto& ed : renderData.entityDrawables) {
-    for (auto& p : ed.layers)
-      entityDrawables[p.first].append({ed.highlightEffect, std::move(p.second)});
+  struct LayerDrawables {
+    EntityHighlightEffect highlight;
+    List<Drawable> const* drawables;
+    Vec2F offset;
+  };
+  Map<EntityRenderLayer, List<LayerDrawables>> entityDrawables;
+  for (auto const& ed : renderData.entityDrawables) {
+    Vec2F offset;
+    if (ed.entityId == m_renderView.localEntity)
+      offset = m_renderView.localOffset;
+    else if (ed.localPose && m_renderView.fraction < 1.0f)
+      offset = ed.localPose->offsetToPrevious * (1.0f - m_renderView.fraction);
+    if (offset != Vec2F())
+      m_renderEntityOffsets.set(ed.entityId, offset);
+    for (auto const& p : ed.layers)
+      entityDrawables[p.first].append({ed.highlightEffect, &p.second, offset});
   }
 
   auto entityDrawableIterator = entityDrawables.begin();
@@ -120,8 +170,8 @@ void WorldPainter::render(WorldRenderData& renderData, function<bool()> lightWai
         break;
       if (until && entityDrawableIterator->first >= *until)
         break;
-      for (auto& edl : entityDrawableIterator->second)
-        drawEntityLayer(std::move(edl.second), edl.first);
+      for (auto const& edl : entityDrawableIterator->second)
+        drawEntityLayer(*edl.drawables, edl.highlight, edl.offset);
       ++entityDrawableIterator;
     }
 
@@ -131,17 +181,17 @@ void WorldPainter::render(WorldRenderData& renderData, function<bool()> lightWai
   renderEntitiesUntil(RenderLayerBackgroundOverlay);
   drawDrawableSet(renderData.backgroundOverlays);
   renderEntitiesUntil(RenderLayerBackgroundTile);
-  m_tilePainter->renderBackground(m_camera);
+  m_tilePainter->renderBackground(camera());
   renderEntitiesUntil(RenderLayerPlatform);
-  m_tilePainter->renderMidground(m_camera);
+  m_tilePainter->renderMidground(camera());
   renderEntitiesUntil(RenderLayerBackParticle);
   renderParticles(renderData, Particle::Layer::Back);
   renderEntitiesUntil(RenderLayerLiquid);
-  m_tilePainter->renderLiquid(m_camera);
+  m_tilePainter->renderLiquid(camera());
   renderEntitiesUntil(RenderLayerMiddleParticle);
   renderParticles(renderData, Particle::Layer::Middle);
   renderEntitiesUntil(RenderLayerForegroundTile);
-  m_tilePainter->renderForeground(m_camera);
+  m_tilePainter->renderForeground(camera());
   renderEntitiesUntil(RenderLayerForegroundOverlay);
   drawDrawableSet(renderData.foregroundOverlays);
   renderEntitiesUntil(RenderLayerFrontParticle);
@@ -153,7 +203,7 @@ void WorldPainter::render(WorldRenderData& renderData, function<bool()> lightWai
 
   auto dimLevel = round(renderData.dimLevel * 255);
   if (dimLevel != 0)
-    m_renderer->render(renderFlatRect(RectF::withSize({}, Vec2F(m_camera.screenSize())), Vec4B(renderData.dimColor, dimLevel), 0.0f));
+    m_renderer->render(renderFlatRect(RectF::withSize({}, Vec2F(camera().screenSize())), Vec4B(renderData.dimColor, dimLevel), 0.0f));
 
   int64_t textureTimeout = m_assets->json("/rendering.config:textureTimeout").toInt();
   m_textPainter->cleanup(textureTimeout);
@@ -162,27 +212,23 @@ void WorldPainter::render(WorldRenderData& renderData, function<bool()> lightWai
   m_tilePainter->cleanup();
 }
 
-void WorldPainter::adjustLighting(WorldRenderData& renderData) {
-  m_tilePainter->adjustLighting(renderData);
-}
-
-void WorldPainter::renderParticles(WorldRenderData& renderData, Particle::Layer layer) {
+void WorldPainter::renderParticles(WorldRenderData const& renderData, Particle::Layer layer) {
   const int textParticleFontSize = m_assets->json("/rendering.config:textParticleFontSize").toInt();
-  const RectF particleRenderWindow = RectF::withSize(Vec2F(), Vec2F(m_camera.screenSize())).padded(m_assets->json("/rendering.config:particleRenderWindowPadding").toInt());
+  const RectF particleRenderWindow = RectF::withSize(Vec2F(), Vec2F(camera().screenSize())).padded(m_assets->json("/rendering.config:particleRenderWindowPadding").toInt());
 
-  if (!renderData.particles)
-    return;
-
-  for (Particle const& particle : *renderData.particles) {
+  for (Particle const& particle : renderData.particles) {
     if (layer != particle.layer)
       continue;
 
-    Vec2F position = m_camera.worldToScreen(particle.position);
+    Vec2F worldPosition = particle.position;
+    if (m_renderView.fraction < 1.0f)
+      worldPosition += renderData.geometry.diff(particle.previousRenderPosition, particle.position) * (1.0f - m_renderView.fraction);
+    Vec2F position = camera().worldToScreen(worldPosition);
 
     if (!particleRenderWindow.contains(position))
       continue;
 
-    Vec2F size = Vec2F::filled(particle.size * m_camera.pixelRatio());
+    Vec2F size = Vec2F::filled(particle.size * camera().pixelRatio());
 
     if (particle.type == Particle::Type::Ember) {
       m_renderer->immediatePrimitives().emplace_back(std::in_place_type_t<RenderQuad>(),
@@ -194,8 +240,8 @@ void WorldPainter::renderParticles(WorldRenderData& renderData, Particle::Layer 
       // Draw a rotated quad streaking in the direction the particle is coming from.
       // Sadly this looks awful.
       Vec2F dir = particle.velocity.normalized();
-      Vec2F sideHalf = dir.rot90() * m_camera.pixelRatio() * particle.size / 2;
-      float length = particle.length * m_camera.pixelRatio();
+      Vec2F sideHalf = dir.rot90() * camera().pixelRatio() * particle.size / 2;
+      float length = particle.length * camera().pixelRatio();
       Vec4B color = particle.color.toRgba();
       float lightMapMultiplier = particle.fullbright ? 0.0f : 1.0f;
       m_renderer->immediatePrimitives().emplace_back(std::in_place_type_t<RenderQuad>(),
@@ -220,12 +266,11 @@ void WorldPainter::renderParticles(WorldRenderData& renderData, Particle::Layer 
       drawable.color = particle.color;
       drawable.rotate(particle.rotation);
       drawable.scale(particle.size);
-      drawable.translate(particle.position);
+      drawable.translate(worldPosition);
       drawDrawable(std::move(drawable));
 
     } else if (particle.type == Particle::Type::Text) {
-      Vec2F position = m_camera.worldToScreen(particle.position);
-      int size = min(128.0f, round((float)textParticleFontSize * m_camera.pixelRatio() * particle.size));
+      int size = min(128.0f, round((float)textParticleFontSize * camera().pixelRatio() * particle.size));
       if (size > 0) {
         m_textPainter->setFontSize(size);
         m_textPainter->setFontColor(particle.color.toRgba());
@@ -239,10 +284,12 @@ void WorldPainter::renderParticles(WorldRenderData& renderData, Particle::Layer 
   m_renderer->flush();
 }
 
-void WorldPainter::renderBars(WorldRenderData& renderData) {
+void WorldPainter::renderBars(WorldRenderData const& renderData) {
   auto offset = m_entityBarOffset;
-  for (auto const& bar : renderData.overheadBars) {
+  for (auto const& [entity, bar] : renderData.overheadBars) {
     auto position = bar.entityPosition + offset;
+    if (auto entityOffset = m_renderEntityOffsets.ptr(entity))
+      position += *entityOffset;
     offset += m_entityBarSpacing;
     if (bar.icon) {
       auto iconDrawPosition = position - (m_entityBarSize / 2).round() + m_entityBarIconOffset;
@@ -263,7 +310,7 @@ void WorldPainter::renderBars(WorldRenderData& renderData) {
   m_renderer->flush();
 }
 
-void WorldPainter::drawEntityLayer(List<Drawable> drawables, EntityHighlightEffect highlightEffect) {
+void WorldPainter::drawEntityLayer(List<Drawable> const& drawables, EntityHighlightEffect highlightEffect, Vec2F offset) {
   highlightEffect.level *= m_highlightConfig.getFloat("maxHighlightLevel", 1.0);
   if (m_highlightDirectives.contains(highlightEffect.type) && highlightEffect.level > 0) {
     // first pass, draw underlay
@@ -275,7 +322,7 @@ void WorldPainter::drawEntityLayer(List<Drawable> drawables, EntityHighlightEffe
           underlayDrawable.fullbright = true;
           underlayDrawable.color = Color::rgbaf(1, 1, 1, highlightEffect.level * d.color.alphaF());
           underlayDrawable.imagePart().addDirectives(underlayDirectives, true);
-          drawDrawable(std::move(underlayDrawable));
+          drawDrawable(std::move(underlayDrawable), offset);
         }
       }
     }
@@ -283,40 +330,40 @@ void WorldPainter::drawEntityLayer(List<Drawable> drawables, EntityHighlightEffe
     // second pass, draw main drawables and overlays
     auto overlayDirectives = m_highlightDirectives[highlightEffect.type].second;
     for (auto& d : drawables) {
-      drawDrawable(d);
+      drawDrawable(d, offset);
       if (!overlayDirectives.empty() && d.isImage()) {
         auto overlayDrawable = Drawable(d);
         overlayDrawable.fullbright = true;
         overlayDrawable.color = Color::rgbaf(1, 1, 1, highlightEffect.level * d.color.alphaF());
         overlayDrawable.imagePart().addDirectives(overlayDirectives, true);
-        drawDrawable(std::move(overlayDrawable));
+        drawDrawable(std::move(overlayDrawable), offset);
       }
     }
   } else {
-    for (auto& d : drawables)
-      drawDrawable(std::move(d));
+    for (auto const& d : drawables)
+      drawDrawable(d, offset);
   }
 }
 
-void WorldPainter::drawDrawable(Drawable drawable) {
-  drawable.position = m_camera.worldToScreen(drawable.position);
-  drawable.scale(m_camera.pixelRatio() * TilePixels, drawable.position);
+void WorldPainter::drawDrawable(Drawable drawable, Vec2F offset) {
+  drawable.position = camera().worldToScreen(drawable.position + offset);
+  drawable.scale(camera().pixelRatio() * TilePixels, drawable.position);
 
   if (drawable.isLine())
-    drawable.linePart().width *= m_camera.pixelRatio();
+    drawable.linePart().width *= camera().pixelRatio();
 
   // draw the drawable if it's on screen
   // if it's not on screen, there's a random chance to pre-load
   // pre-load is not done on every tick because it's expensive to look up images with long paths
-  if (RectF::withSize(Vec2F(), Vec2F(m_camera.screenSize())).intersects(drawable.boundBox(false)))
+  if (RectF::withSize(Vec2F(), Vec2F(camera().screenSize())).intersects(drawable.boundBox(false)))
     m_drawablePainter->drawDrawable(drawable);
-  else if (drawable.isImage() && Random::randf() < m_preloadTextureChance)
+  else if (drawable.isImage() && m_preloadRandom.randf() < m_preloadTextureChance)
     m_assets->tryImage(drawable.imagePart().image);
 }
 
-void WorldPainter::drawDrawableSet(List<Drawable>& drawables) {
-  for (Drawable& drawable : drawables)
-    drawDrawable(std::move(drawable));
+void WorldPainter::drawDrawableSet(List<Drawable> const& drawables) {
+  for (auto const& drawable : drawables)
+    drawDrawable(drawable);
 
   m_renderer->flush();
 }

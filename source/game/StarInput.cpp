@@ -397,10 +397,12 @@ List<std::pair<InputEvent, bool>> const& Input::inputEventsThisFrame() const {
 void Input::reset(bool clear) {
   m_inputEvents.clear();
   if (clear) {
+    m_pressedMods = KeyMod::NoMod;
     m_keyStates.clear();
     m_mouseStates.clear();
     m_controllerStates.clear();
     m_bindStates.clear();
+    m_activeTags.clear();
   } else {
     auto eraseCond = [](auto& p) {
       if (p.second.held)

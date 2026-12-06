@@ -32,6 +32,8 @@ unsigned Application::framesSkipped() const { return 0; }
 
 void Application::render() {}
 
+void Application::systemResumed() {}
+
 void Application::getAudioData(int16_t* samples, size_t sampleCount) {
   for (size_t i = 0; i < sampleCount; ++i)
     samples[i] = 0;

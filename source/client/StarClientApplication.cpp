@@ -14,6 +14,7 @@
 #include "StarWorldTemplate.hpp"
 #include "StarWorldClient.hpp"
 #include "StarRootLoader.hpp"
+#include "StarPerformanceTelemetry.hpp"
 #include "StarInput.hpp"
 #include "StarVoice.hpp"
 #include "StarCurve25519.hpp"
@@ -200,7 +201,18 @@ void ClientApplication::applicationInit(ApplicationControllerPtr appController) 
   appController->setCursorVisible(true);
 
   auto configuration = m_root->configuration();
+  if (configuration->get("performanceTelemetry", false).toBool()
+      && !PerformanceTelemetry::start(std::filesystem::u8path(m_root->toStoragePath("performance").utf8())))
+    Logger::warn("Performance telemetry could not create its output directory");
+  auto fixtureLaunch = configuration->get("performanceFixtureAutoJoin", "").toString();
+  if (fixtureLaunch == "singleplayer")
+    m_fixtureLaunch = FixtureLaunch::SinglePlayer;
+  else if (fixtureLaunch == "loopback")
+    m_fixtureLaunch = FixtureLaunch::Loopback;
   bool vsync = configuration->get("vsync").toBool();
+  auto adaptiveVsync = configuration->getPath("performance.render.adaptiveVsync", true).optBool();
+  if (!adaptiveVsync)
+    Logger::warn("Invalid performance.render.adaptiveVsync; using true");
   Vec2U windowedSize = jsonToVec2U(configuration->get("windowedResolution"));
   Vec2U fullscreenSize = jsonToVec2U(configuration->get("fullscreenResolution"));
   bool fullscreen = configuration->get("fullscreen").toBool();
@@ -230,8 +242,50 @@ void ClientApplication::applicationInit(ApplicationControllerPtr appController) 
   if (auto jServerUpdateRate = configuration->get("serverUpdateRate"))
     ServerGlobalTimestep = 1.0f / jServerUpdateRate.toFloat();
 
+  auto readRenderLimit = [&](String const& key, int fallback, int minValue) {
+    auto setting = configuration->getPath(key, fallback);
+    if (setting.isType(Json::Type::Int)) {
+      auto value = setting.toInt();
+      if (value >= minValue && value <= 240)
+        return static_cast<unsigned>(value);
+    }
+    Logger::warn("Invalid {} (expected an integer from {} to 240); using {}", key, minValue, fallback);
+    return static_cast<unsigned>(fallback);
+  };
+  auto renderLimit = readRenderLimit("performance.render.targetFps", 0, 0);
+  if (renderLimit && updateRate > 0.0f && updateRate <= 1e9f && 1e9 / updateRate < INT64_MAX / 2) {
+    // GlobalTimestep is a float. Use the exact default rate for the clock.
+    if (!configuration->get("updateRate"))
+      updateRate = 60.0f;
+    auto unfocusedLimit = readRenderLimit("performance.render.unfocusedFps", 30, 1);
+    auto alignFixedVSync = configuration->getPath("performance.render.fixedVsyncPhaseAlignment", false).optBool();
+    if (!alignFixedVSync)
+      Logger::warn("Invalid performance.render.fixedVsyncPhaseAlignment; using false");
+    auto presentDuringCatchup = configuration->getPath("performance.render.presentDuringCatchup", false).optBool();
+    if (!presentDuringCatchup)
+      Logger::warn("Invalid performance.render.presentDuringCatchup; using false");
+    auto alignTickPhase = configuration->getPath("performance.render.tickPhaseAlignment", false).optBool();
+    if (!alignTickPhase)
+      Logger::warn("Invalid performance.render.tickPhaseAlignment; using false");
+    RenderPacingOptions pacing;
+    pacing.alignFixedVSyncPhase = alignFixedVSync.value(false);
+    pacing.presentDuringCatchup = presentDuringCatchup.value(false);
+    pacing.alignTickPhase = alignTickPhase.value(false);
+    m_independentRender = appController->setRenderFpsLimit(renderLimit, min(renderLimit, unfocusedLimit), pacing);
+    auto interpolation = configuration->getPath("performance.render.interpolation", "compatible");
+    if (interpolation != Json("compatible") && interpolation != Json("off")) {
+      Logger::warn("Invalid performance.render.interpolation; using compatible");
+      interpolation = "compatible";
+    }
+    m_interpolateRender = m_independentRender && renderLimit > updateRate && interpolation == Json("compatible");
+    if (m_independentRender)
+      Logger::info("Application: fixed updates at {} Hz, render limit {} FPS ({} unfocused)",
+          updateRate, renderLimit, min(renderLimit, unfocusedLimit));
+  } else if (renderLimit) {
+    Logger::warn("Application: cannot schedule independent rendering at {} updates per second; using the legacy loop", updateRate);
+  }
   appController->setTargetUpdateRate(updateRate);
-  appController->setVSyncEnabled(vsync);
+  appController->setVSyncEnabled(vsync, adaptiveVsync.value(true));
   appController->setCursorHardware(configuration->get("hardwareCursor").optBool().value(true));
 
   // Must be called before anything that can invoke an asset load.
@@ -418,6 +472,22 @@ void ClientApplication::update() {
     updateTitle(dt);
   else if (m_state > MainAppState::Title)
     updateRunning(dt);
+
+  if (m_independentRender) {
+    ++m_renderTick;
+    auto worldClient = m_state > MainAppState::Title ? m_universeClient->worldClient() : WorldClientPtr{};
+    if (worldClient && worldClient->inWorld()) {
+      // Entity draw callbacks also emit one-shot audio and particles. Finish
+      // them on the simulation tick, including ticks that are never drawn.
+      worldClient->render(m_renderSnapshot.world, TilePainter::BorderTileSize);
+      m_snapshotLightRead = false;
+      m_renderSnapshot.publish({worldClient->worldEpoch(), m_renderTick, m_player->entityId(), m_player->position(),
+          m_worldPainter->camera().rawCenterWorldPosition(), m_player->isTeleporting() || worldClient->mainPlayerDead(),
+          m_player->renderGeneration()});
+    } else {
+      m_renderSnapshot.invalidate();
+    }
+  }
   
   // Swallow leftover encoded voice data if we aren't in-game to allow mic read to continue for settings.
   if (m_state <= MainAppState::Title) {
@@ -457,16 +527,22 @@ void ClientApplication::render() {
 
   } else if (m_state > MainAppState::Title) {
     WorldClientPtr worldClient = m_universeClient->worldClient();
-    if (worldClient) {
+    if (worldClient && (!m_independentRender || m_renderSnapshot.valid())) {
       auto totalStart = Time::monotonicMicroseconds();
       renderer->switchEffectConfig("world");
       auto clientStart = totalStart;
-      worldClient->render(m_renderData, TilePainter::BorderTileSize);
+      if (!m_independentRender)
+        worldClient->render(m_renderSnapshot.world, TilePainter::BorderTileSize);
+      if (m_independentRender)
+        m_worldPainter->setRenderView(m_interpolateRender ? m_renderSnapshot.view(renderInterpolation()) : RenderView{});
       LogMap::set("client_render_world_client", strf(u8"{:05d}\u00b5s", Time::monotonicMicroseconds() - clientStart));
 
       auto paintStart = Time::monotonicMicroseconds();
-      m_worldPainter->render(m_renderData, [&]() -> bool {
-        return worldClient->waitForLighting(&m_renderData);
+      auto snapshotTick = m_independentRender ? Maybe<uint64_t>(m_renderTick) : Maybe<uint64_t>();
+      m_worldPainter->render(m_renderSnapshot.world, snapshotTick, [&](WorldLightRenderData& light) -> bool {
+        if (m_independentRender && m_snapshotLightRead)
+          return false;
+        return m_snapshotLightRead = worldClient->tryTakeLighting(light);
       });
       LogMap::set("client_render_world_painter", strf(u8"{:05d}\u00b5s", Time::monotonicMicroseconds() - paintStart));
       LogMap::set("client_render_world_total", strf(u8"{:05d}\u00b5s", Time::monotonicMicroseconds() - totalStart));
@@ -486,14 +562,40 @@ void ClientApplication::render() {
     }
     renderer->switchEffectConfig("interface");
     auto start = Time::monotonicMicroseconds();
-    m_mainInterface->renderInWorldElements();
+    if (!m_independentRender || (worldClient && m_renderSnapshot.valid()))
+      m_mainInterface->renderInWorldElements();
     m_mainInterface->render();
     m_cinematicOverlay->render();
+    if (m_independentRender)
+      m_worldPainter->clearRenderView();
     LogMap::set("client_render_interface", strf(u8"{:05d}\u00b5s", Time::monotonicMicroseconds() - start));
   }
 
   if (!m_errorScreen->accepted())
     m_errorScreen->render();
+}
+
+void ClientApplication::systemResumed() {
+  m_renderSnapshot.invalidate();
+  if (!m_mainInterface || !m_mainInterface->fixedCamera())
+    m_cameraWorldEpoch.reset();
+  m_heldKeyEvents.clear();
+  m_edgeKeyEvents.clear();
+  m_controllerLeftStick = {};
+  m_controllerRightStick = {};
+  m_input->reset(true);
+  m_guiContext->setShiftHeld(false);
+
+  if (m_player) {
+    m_player->endPrimaryFire();
+    m_player->endAltFire();
+    m_player->endTrigger();
+  }
+
+  if (m_universeClient) {
+    if (auto world = m_universeClient->worldClient())
+      world->resetNetworkInterpolationClock();
+  }
 }
 
 void ClientApplication::getAudioData(int16_t* sampleData, size_t frameCount) {
@@ -603,6 +705,8 @@ unsigned ClientApplication::framesSkipped() const {
 
 void ClientApplication::changeState(MainAppState newState) {
   MainAppState oldState = m_state;
+  if (oldState != newState)
+    m_renderSnapshot.invalidate();
   m_state = newState;
   auto& app = appController();
 
@@ -965,6 +1069,27 @@ void ClientApplication::updateError(float) {
 }
 
 void ClientApplication::updateTitle(float dt) {
+  if (m_fixtureLaunch == FixtureLaunch::SinglePlayer || m_fixtureLaunch == FixtureLaunch::Loopback) {
+    auto launch = m_fixtureLaunch;
+    m_fixtureLaunch = FixtureLaunch::Disabled;
+    if (m_playerStorage->playerCount() != 1) {
+      setError("Performance fixture requires exactly one saved player");
+      return;
+    }
+    if (launch == FixtureLaunch::Loopback) {
+      auto port = m_root->configuration()->get("gameServerPort").toUInt();
+      if (port == 0 || port > 65535) {
+        setError("Performance fixture requires a valid loopback port");
+        return;
+      }
+      m_pendingMultiPlayerConnection = PendingMultiPlayerConnection{
+          HostAddressWithPort(HostAddress::localhost(), (uint16_t)port), {}, {}, false};
+    }
+    m_fixtureLaunch = FixtureLaunch::WaitingForWorld;
+    changeState(launch == FixtureLaunch::SinglePlayer ? MainAppState::SinglePlayer : MainAppState::MultiPlayer);
+    return;
+  }
+
   m_cinematicOverlay->update(dt);
 
   m_titleScreen->update(dt);
@@ -1056,6 +1181,14 @@ void ClientApplication::updateRunning(float dt) {
   try {
     auto& app = appController();
     auto worldClient = m_universeClient->worldClient();
+    if (m_fixtureLaunch == FixtureLaunch::WaitingForWorld && worldClient && worldClient->inWorld()) {
+      m_fixtureLaunch = FixtureLaunch::Disabled;
+      Logger::info("Performance fixture entered world");
+      if (PerformanceTelemetry::enabled()) {
+        auto stamp = PerformanceTelemetry::now();
+        PerformanceTelemetry::recordSpan("event.world.ready", stamp, stamp);
+      }
+    }
     auto p2pNetworkingService = app->p2pNetworkingService();
     bool clientIPJoinable = m_root->configuration()->get("clientIPJoinable").toBool();
     bool clientP2PJoinable = m_root->configuration()->get("clientP2PJoinable").toBool();
@@ -1346,14 +1479,37 @@ bool ClientApplication::isActionTakenEdge(InterfaceAction action) const {
 }
 
 void ClientApplication::updateCamera(float dt) {
-  if (!m_universeClient->worldClient())
+  auto worldClient = m_universeClient->worldClient();
+  if (!worldClient || (m_independentRender && !worldClient->inWorld()))
     return;
 
   WorldCamera& camera = m_worldPainter->camera();
+  if (m_independentRender) {
+    camera.setScreenSize(renderer()->screenSize());
+    camera.setTargetPixelRatio(m_root->configuration()->get("zoomLevel").toFloat());
+  }
   camera.update(dt);
 
-  if (m_mainInterface->fixedCamera())
+  bool const fixedCamera = m_mainInterface->fixedCamera();
+  auto playerCameraPosition = m_player->cameraPosition();
+  auto const& geometry = worldClient->geometry();
+  if (m_independentRender && (!m_cameraWorldEpoch || *m_cameraWorldEpoch != worldClient->worldEpoch())) {
+    m_cameraWorldEpoch = worldClient->worldEpoch();
+    m_cameraPositionSmoother = playerCameraPosition;
+    m_cameraSmoothDelta = {};
+    m_cameraXOffset = m_cameraYOffset = m_cameraOffsetDownTime = 0.0f;
+    m_snapBackCameraOffset = false;
+    if (fixedCamera) {
+      camera.setWorldGeometry(geometry);
+      camera.setCenterWorldPosition(playerCameraPosition, true);
+    }
+  }
+
+  if (fixedCamera) {
+    if (m_independentRender)
+      worldClient->setClientWindow(camera.worldTileRect());
     return;
+  }
 
   auto assets = m_root->assets();
 
@@ -1363,12 +1519,10 @@ void ClientApplication::updateCamera(float dt) {
   float cameraSpeedFactor = 30.0f / m_root->configuration()->get("cameraSpeedFactor").toFloat();
   cameraSpeedFactor /= (dt * 60.f);
 
-  auto playerCameraPosition = m_player->cameraPosition();
-
   if (isActionTaken(InterfaceAction::CameraShift)) {
     m_snapBackCameraOffset = false;
     m_cameraOffsetDownTime += dt;
-    Vec2F aim = m_universeClient->worldClient()->geometry().diff(m_mainInterface->cursorWorldPosition(), playerCameraPosition);
+    Vec2F aim = geometry.diff(m_mainInterface->cursorWorldPosition(), playerCameraPosition);
 
     float magnitude = aim.magnitude() / (triggerRadius / camera.pixelRatio());
     if (magnitude > deadzone) {
@@ -1401,14 +1555,14 @@ void ClientApplication::updateCamera(float dt) {
   const float cameraSmoothRadius = assets->json("/interface.config:cameraSmoothRadius").toFloat();
   const float cameraSmoothFactor = assets->json("/interface.config:cameraSmoothFactor").toFloat();
 
-  auto cameraSmoothDistance = m_universeClient->worldClient()->geometry().diff(m_cameraPositionSmoother, newCameraPosition).magnitude();
+  auto cameraSmoothDistance = geometry.diff(m_cameraPositionSmoother, newCameraPosition).magnitude();
   if (cameraSmoothDistance > cameraSmoothRadius) {
-    auto cameraDelta = m_universeClient->worldClient()->geometry().diff(m_cameraPositionSmoother, newCameraPosition);
+    auto cameraDelta = geometry.diff(m_cameraPositionSmoother, newCameraPosition);
     m_cameraPositionSmoother = newCameraPosition + cameraDelta.normalized() * cameraSmoothRadius;
     m_cameraSmoothDelta = {};
   }
 
-  auto cameraDelta = m_universeClient->worldClient()->geometry().diff(m_cameraPositionSmoother, newCameraPosition);
+  auto cameraDelta = geometry.diff(m_cameraPositionSmoother, newCameraPosition);
   if (cameraDelta.magnitude() > assets->json("/interface.config:cameraSmoothDeadzone").toFloat())
     newCameraPosition = newCameraPosition + cameraDelta * (cameraSmoothFactor - 1.0) / cameraSmoothFactor;
   m_cameraPositionSmoother = newCameraPosition;
@@ -1418,10 +1572,10 @@ void ClientApplication::updateCamera(float dt) {
 
   auto smoothDelta = newCameraPosition - baseCamera;
 
-  m_worldPainter->setCameraPosition(m_universeClient->worldClient()->geometry(), baseCamera + (smoothDelta + m_cameraSmoothDelta) * 0.5f);
+  m_worldPainter->setCameraPosition(geometry, baseCamera + (smoothDelta + m_cameraSmoothDelta) * 0.5f);
   m_cameraSmoothDelta = smoothDelta;
 
-  m_universeClient->worldClient()->setClientWindow(camera.worldTileRect());
+  worldClient->setClientWindow(camera.worldTileRect());
 }
 
 }

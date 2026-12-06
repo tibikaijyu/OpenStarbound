@@ -1,4 +1,5 @@
 #include "StarUniverseConnection.hpp"
+#include "StarPerformanceTelemetry.hpp"
 #include "StarFormat.hpp"
 #include "StarLogging.hpp"
 #include <thread>
@@ -38,6 +39,7 @@ void UniverseConnection::close() {
 }
 
 void UniverseConnection::push(List<PacketPtr> packets) {
+  PerformanceTelemetry::Scope trace("network.connection.enqueue");
   MutexLocker locker(m_mutex);
   m_sendQueue.appendAll(std::move(packets));
 }
@@ -48,6 +50,7 @@ void UniverseConnection::pushSingle(PacketPtr packet) {
 }
 
 List<PacketPtr> UniverseConnection::pull() {
+  PerformanceTelemetry::Scope trace("network.connection.dequeue");
   MutexLocker locker(m_mutex);
   return List<PacketPtr>::from(take(m_receiveQueue));
 }

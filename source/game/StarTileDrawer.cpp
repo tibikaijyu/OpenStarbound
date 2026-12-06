@@ -7,6 +7,9 @@
 #include "StarAssets.hpp"
 #include "StarRoot.hpp"
 
+#include <array>
+#include <cstring>
+
 namespace Star {
 
 RenderTile TileDrawer::DefaultRenderTile{
@@ -183,6 +186,37 @@ RenderTile const& TileDrawer::getRenderTile(WorldRenderData const& renderData, V
     return renderData.tiles(Vec2S(arrayPos));
 
   return DefaultRenderTile;
+}
+
+uint64_t TileDrawer::hashTileRegion(WorldRenderData const& renderData, RectI const& worldCoordRange, TileHashData data) {
+  constexpr size_t LiquidOffset = offsetof(RenderTile, liquidId);
+  if (data == TileHashData::Terrain)
+    return hashTileRegionBytes<0, LiquidOffset>(renderData, worldCoordRange);
+  return hashTileRegionBytes<LiquidOffset, sizeof(LiquidId) + sizeof(RenderTile::liquidLevel)>(renderData, worldCoordRange);
+}
+
+template <size_t Offset, size_t Length>
+uint64_t TileDrawer::hashTileRegionBytes(WorldRenderData const& renderData, RectI const& worldCoordRange) {
+  thread_local ByteArray bytes;
+  bytes.clear();
+
+  // Identical tile bytes can be clipped to different locations. Terrain variants also depend on world width.
+  auto const worldWidth = renderData.geometry.width();
+  bytes.append(reinterpret_cast<char const*>(&worldWidth), sizeof(worldWidth));
+  forEachRenderTileRect(renderData, worldCoordRange, [&](RectI const& indices, Vec2I const& worldOffset) {
+    auto const start = indices.min() + worldOffset;
+    std::array<int, 4> const span{start.x(), start.y(), indices.width(), indices.height()};
+    bytes.append(reinterpret_cast<char const*>(span.data()), span.size() * sizeof(int));
+
+    size_t const startByte = bytes.size();
+    bytes.resize(startByte + size_t(indices.width()) * size_t(indices.height()) * Length);
+    auto* destination = bytes.ptr() + startByte;
+    renderData.tiles.forEach(Array2S(indices.min()), Array2S(indices.size()), [&](Array2S const&, RenderTile const& tile) {
+      std::memcpy(destination, reinterpret_cast<char const*>(&tile) + Offset, Length);
+      destination += Length;
+    });
+  });
+  return XXH3_64bits(bytes.ptr(), bytes.size());
 }
 
 TileDrawer::QuadZLevel TileDrawer::materialZLevel(uint32_t zLevel, MaterialId material, MaterialHue hue, MaterialColorVariant colorVariant) {

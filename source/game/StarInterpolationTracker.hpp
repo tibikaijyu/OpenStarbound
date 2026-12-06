@@ -18,6 +18,7 @@ public:
 
   void receiveTimeUpdate(double remoteTime);
   void update(double newLocalTime);
+  void resetClock();
 
   // Lead time that incoming interpolated data as of this moment should be
   // marked for.  If interpolation is disabled, this is always 0.0

@@ -1,7 +1,7 @@
 #include "StarTilePainter.hpp"
+#include "StarPerformanceTelemetry.hpp"
 #include "StarLexicalCast.hpp"
 #include "StarJsonExtra.hpp"
-#include "StarXXHash.hpp"
 #include "StarMaterialDatabase.hpp"
 #include "StarLiquidsDatabase.hpp"
 #include "StarAssets.hpp"
@@ -35,26 +35,26 @@ TilePainter::TilePainter(RendererPtr renderer) : TileDrawer() {
   }
 }
 
-void TilePainter::adjustLighting(WorldRenderData& renderData) const {
-  RectI lightRange = RectI::withSize(renderData.lightMinPosition, Vec2I(renderData.lightMap.size()));
+void TilePainter::adjustLighting(WorldRenderData const& renderData, WorldLightRenderData& light) const {
+  RectI lightRange = RectI::withSize(light.minPosition, Vec2I(light.map.size()));
   forEachRenderTile(renderData, lightRange, [&](Vec2I const& pos, RenderTile const& tile) {
       // Only adjust lighting for tiles with liquid above the draw threshold
       float drawLevel = liquidDrawLevel(byteToFloat(tile.liquidLevel));
       if (drawLevel == 0.0f)
         return;
 
-      auto lightIndex = Vec2U(pos - renderData.lightMinPosition);
-      auto lightValue = renderData.lightMap.get(lightIndex.x(), lightIndex.y());
+      auto lightIndex = Vec2U(pos - light.minPosition);
+      auto lightValue = light.map.get(lightIndex.x(), lightIndex.y());
 
       auto const& liquid = m_liquids[tile.liquidId];
       float darknessLevel = (1.f - (lightValue.sum() / 3.0f)) * drawLevel;
       lightValue = lightValue.piecewiseMultiply(Vec3F::filled(1.f - darknessLevel) + liquid.bottomLightMix * darknessLevel);
 
-      renderData.lightMap.set(lightIndex.x(), lightIndex.y(), lightValue);
+      light.map.set(lightIndex.x(), lightIndex.y(), lightValue);
     });
 }
 
-void TilePainter::setup(WorldCamera const& camera, WorldRenderData& renderData) {
+void TilePainter::setup(WorldCamera const& camera, WorldRenderData const& renderData, Maybe<uint64_t> snapshotTick) {
   auto cameraCenter = camera.centerWorldPosition();
   if (m_lastCameraCenter)
     m_cameraPan = renderData.geometry.diff(cameraCenter, *m_lastCameraCenter);
@@ -62,6 +62,12 @@ void TilePainter::setup(WorldCamera const& camera, WorldRenderData& renderData) 
 
   //Kae: Padded by one to fix culling issues with certain tile pieces at chunk borders, such as grass.
   RectI chunkRange = RectI::integral(RectF(camera.worldTileRect().padded(1)).scaled(1.0f / RenderChunkSize));
+  if (snapshotTick && m_preparedTick == snapshotTick && m_preparedChunkRange == chunkRange)
+    return;
+
+  PerformanceTelemetry::Scope trace("cpu.tile.setup");
+  m_preparedTick = snapshotTick;
+  m_preparedChunkRange = chunkRange;
 
   size_t chunks = chunkRange.volume();
   m_pendingTerrainChunks.resize(chunks);
@@ -104,8 +110,10 @@ void TilePainter::renderForeground(WorldCamera const& camera) {
 }
 
 void TilePainter::cleanup() {
-  m_pendingTerrainChunks.clear();
-  m_pendingLiquidChunks.clear();
+  if (!m_preparedTick) {
+    m_pendingTerrainChunks.clear();
+    m_pendingLiquidChunks.clear();
+  }
 
   m_textureCache.cleanup();
   m_terrainChunkCache.cleanup();
@@ -117,35 +125,6 @@ size_t TilePainter::TextureKeyHash::operator()(TextureKey const& key) const {
     return hashOf(key.typeIndex(), key.get<MaterialPieceTextureKey>());
   else
     return hashOf(key.typeIndex(), key.get<AssetTextureKey>());
-}
-
-TilePainter::ChunkHash TilePainter::terrainChunkHash(WorldRenderData& renderData, Vec2I chunkIndex) {
-  //XXHash3 hasher;
-  static ByteArray buffer;
-  buffer.clear();
-  RectI tileRange = RectI::withSize(chunkIndex * RenderChunkSize, Vec2I::filled(RenderChunkSize)).padded(MaterialRenderProfileMaxNeighborDistance);
-  forEachRenderTile(renderData, tileRange, [&](Vec2I const&, RenderTile const& renderTile) {
-    //renderTile.hashPushTerrain(hasher);
-    buffer.append((char*)&renderTile, offsetof(RenderTile, liquidId));
-  });
-
-  //return hasher.digest();
-  return XXH3_64bits(buffer.ptr(), buffer.size());
-}
-
-TilePainter::ChunkHash TilePainter::liquidChunkHash(WorldRenderData& renderData, Vec2I chunkIndex) {
-  ///XXHash3 hasher;
-  RectI tileRange = RectI::withSize(chunkIndex * RenderChunkSize, Vec2I::filled(RenderChunkSize)).padded(MaterialRenderProfileMaxNeighborDistance);
-  static ByteArray buffer;
-  buffer.clear();
-
-  forEachRenderTile(renderData, tileRange, [&](Vec2I const&, RenderTile const& renderTile) {
-    //renderTile.hashPushLiquid(hasher);
-    buffer.append((char*)&renderTile.liquidId, sizeof(LiquidId) + sizeof(LiquidLevel));
-  });
-
-  //return hasher.digest();
-  return XXH3_64bits(buffer.ptr(), buffer.size());
 }
 
 void TilePainter::renderTerrainChunks(WorldCamera const& camera, TerrainLayer terrainLayer) {
@@ -168,12 +147,13 @@ void TilePainter::renderTerrainChunks(WorldCamera const& camera, TerrainLayer te
   m_renderer->flush();
 }
 
-shared_ptr<TilePainter::TerrainChunk const> TilePainter::getTerrainChunk(WorldRenderData& renderData, Vec2I chunkIndex) {
-  pair<Vec2I, ChunkHash> chunkKey = {chunkIndex, terrainChunkHash(renderData, chunkIndex)};
+shared_ptr<TilePainter::TerrainChunk const> TilePainter::getTerrainChunk(WorldRenderData const& renderData, Vec2I chunkIndex) {
+  RectI tileRange = RectI::withSize(chunkIndex * RenderChunkSize, Vec2I::filled(RenderChunkSize));
+  pair<Vec2I, ChunkHash> chunkKey = {chunkIndex,
+    hashTileRegion(renderData, tileRange.padded(MaterialRenderProfileMaxNeighborDistance), TileHashData::Terrain)};
   return m_terrainChunkCache.get(chunkKey, [&](auto const&) {
       HashMap<TerrainLayer, HashMap<QuadZLevel, List<RenderPrimitive>>> terrainPrimitives;
 
-      RectI tileRange = RectI::withSize(chunkIndex * RenderChunkSize, Vec2I::filled(RenderChunkSize));
       for (int x = tileRange.xMin(); x < tileRange.xMax(); ++x) {
         for (int y = tileRange.yMin(); y < tileRange.yMax(); ++y) {
           bool occluded = this->produceTerrainPrimitives(terrainPrimitives[TerrainLayer::Foreground], TerrainLayer::Foreground, {x, y}, renderData);
@@ -197,12 +177,13 @@ shared_ptr<TilePainter::TerrainChunk const> TilePainter::getTerrainChunk(WorldRe
     });
 }
 
-shared_ptr<TilePainter::LiquidChunk const> TilePainter::getLiquidChunk(WorldRenderData& renderData, Vec2I chunkIndex) {
-  pair<Vec2I, ChunkHash> chunkKey = {chunkIndex, liquidChunkHash(renderData, chunkIndex)};
+shared_ptr<TilePainter::LiquidChunk const> TilePainter::getLiquidChunk(WorldRenderData const& renderData, Vec2I chunkIndex) {
+  RectI tileRange = RectI::withSize(chunkIndex * RenderChunkSize, Vec2I::filled(RenderChunkSize));
+  pair<Vec2I, ChunkHash> chunkKey = {chunkIndex,
+    hashTileRegion(renderData, tileRange.padded(MaterialRenderProfileMaxNeighborDistance), TileHashData::Liquid)};
   return m_liquidChunkCache.get(chunkKey, [&](auto const&) {
       HashMap<LiquidId, List<RenderPrimitive>> liquidPrimitives;
 
-      RectI tileRange = RectI::withSize(chunkIndex * RenderChunkSize, Vec2I::filled(RenderChunkSize));
       for (int x = tileRange.xMin(); x < tileRange.xMax(); ++x) {
         for (int y = tileRange.yMin(); y < tileRange.yMax(); ++y)
           this->produceLiquidPrimitives(liquidPrimitives, {x, y}, renderData);

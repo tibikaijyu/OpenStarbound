@@ -18,6 +18,12 @@ struct AudioFormat {
   unsigned channels;
 };
 
+struct RenderPacingOptions {
+  bool alignFixedVSyncPhase = false;
+  bool presentDuringCatchup = false;
+  bool alignTickPhase = false;
+};
+
 // Window size defaults to 800x600, target update rate to 60hz, maximized and
 // fullscreen are false, vsync is on, the cursor is visible, and audio and text
 // input are disabled.
@@ -27,6 +33,8 @@ public:
 
   // Target hz at which update() will be called
   virtual void setTargetUpdateRate(float targetUpdateRate) = 0;
+  // A positive limit enables independent simulation and presentation clocks.
+  virtual bool setRenderFpsLimit(unsigned focusedFps, unsigned unfocusedFps, RenderPacingOptions options = {}) = 0;
   // Window that controls how long the update rate will be increased or
   // decreased to make up for rate errors in the past.
   virtual void setUpdateTrackWindow(float updateTrackWindow) = 0;
@@ -42,7 +50,7 @@ public:
   #ifdef STAR_SYSTEM_WINDOWS
   virtual void setBorderlessWorkaround(bool active) = 0;
   #endif
-  virtual void setVSyncEnabled(bool vSync) = 0;
+  virtual void setVSyncEnabled(bool vSync, bool preferAdaptive = true) = 0;
   virtual void setCursorVisible(bool cursorVisible) = 0;
   virtual void setCursorPosition(Vec2I cursorPosition) = 0;
   virtual void setCursorHardware(bool cursorHardware) = 0;

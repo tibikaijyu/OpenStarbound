@@ -30,20 +30,19 @@ public:
   TilePainter(RendererPtr renderer);
 
   // Adjusts lighting levels for liquids.
-  void adjustLighting(WorldRenderData& renderData) const;
+  void adjustLighting(WorldRenderData const& renderData, WorldLightRenderData& light) const;
 
   // Sets up chunk data for every chunk that intersects the rendering region
   // and prepares it for rendering.  Do not call cleanup in between calling
   // setup and each render method.
-  void setup(WorldCamera const& camera, WorldRenderData& renderData);
+  void setup(WorldCamera const& camera, WorldRenderData const& renderData, Maybe<uint64_t> snapshotTick);
 
   void renderBackground(WorldCamera const& camera);
   void renderMidground(WorldCamera const& camera);
   void renderLiquid(WorldCamera const& camera);
   void renderForeground(WorldCamera const& camera);
 
-  // Clears any render data, as well as cleaning up old cached textures and
-  // chunks.
+  // Cleans up old cached textures and chunks.
   void cleanup();
 
 private:
@@ -70,17 +69,11 @@ private:
     size_t operator()(TextureKey const& key) const;
   };
 
-  // chunkIndex here is the index of the render chunk such that chunkIndex *
-  // RenderChunkSize results in the coordinate of the lower left most tile in
-  // the render chunk.
-
-  static ChunkHash terrainChunkHash(WorldRenderData& renderData, Vec2I chunkIndex);
-  static ChunkHash liquidChunkHash(WorldRenderData& renderData, Vec2I chunkIndex);
-
   void renderTerrainChunks(WorldCamera const& camera, TerrainLayer terrainLayer);
 
-  shared_ptr<TerrainChunk const> getTerrainChunk(WorldRenderData& renderData, Vec2I chunkIndex);
-  shared_ptr<LiquidChunk const> getLiquidChunk(WorldRenderData& renderData, Vec2I chunkIndex);
+  // chunkIndex * RenderChunkSize is the lower-left tile of the chunk.
+  shared_ptr<TerrainChunk const> getTerrainChunk(WorldRenderData const& renderData, Vec2I chunkIndex);
+  shared_ptr<LiquidChunk const> getLiquidChunk(WorldRenderData const& renderData, Vec2I chunkIndex);
 
   bool produceTerrainPrimitives(HashMap<QuadZLevel, List<RenderPrimitive>>& primitives,
       TerrainLayer terrainLayer, Vec2I const& pos, WorldRenderData const& renderData);
@@ -99,6 +92,8 @@ private:
 
   List<shared_ptr<TerrainChunk const>> m_pendingTerrainChunks;
   List<shared_ptr<LiquidChunk const>> m_pendingLiquidChunks;
+  Maybe<uint64_t> m_preparedTick;
+  RectI m_preparedChunkRange;
 
   Maybe<Vec2F> m_lastCameraCenter;
   Vec2F m_cameraPan;

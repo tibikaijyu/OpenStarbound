@@ -1,11 +1,13 @@
 #pragma once
 
 #include "StarWorldRenderData.hpp"
+#include "StarRenderSnapshot.hpp"
 #include "StarTilePainter.hpp"
 #include "StarEnvironmentPainter.hpp"
 #include "StarTextPainter.hpp"
 #include "StarDrawablePainter.hpp"
 #include "StarRenderer.hpp"
+#include "StarRandom.hpp"
 
 namespace Star {
 
@@ -21,21 +23,28 @@ public:
   void setCameraPosition(WorldGeometry const& worldGeometry, Vec2F const& position);
 
   WorldCamera& camera();
+  Vec2F projectEntityAnchor(EntityId entity, Vec2F position);
+  void setRenderView(RenderView view);
+  void clearRenderView();
 
   void update(float dt);
-  void render(WorldRenderData& renderData, function<bool()> lightWaiter);
-  void adjustLighting(WorldRenderData& renderData);
+  void render(WorldRenderData const& renderData, Maybe<uint64_t> snapshotTick, function<bool(WorldLightRenderData&)> lightWaiter);
 
 private:
-  void renderParticles(WorldRenderData& renderData, Particle::Layer layer);
-  void renderBars(WorldRenderData& renderData);
+  void renderParticles(WorldRenderData const& renderData, Particle::Layer layer);
+  void renderBars(WorldRenderData const& renderData);
 
-  void drawEntityLayer(List<Drawable> drawables, EntityHighlightEffect highlightEffect = EntityHighlightEffect());
+  void drawEntityLayer(List<Drawable> const& drawables, EntityHighlightEffect highlightEffect, Vec2F offset);
 
-  void drawDrawable(Drawable drawable);
-  void drawDrawableSet(List<Drawable>& drawable);
+  void drawDrawable(Drawable drawable, Vec2F offset = {});
+  void drawDrawableSet(List<Drawable> const& drawable);
 
   WorldCamera m_camera;
+  Maybe<WorldCamera> m_renderCamera;
+  RenderView m_renderView;
+  HashMap<EntityId, Vec2F> m_renderEntityOffsets;
+  WorldLightRenderData m_light;
+  Maybe<uint64_t> m_renderedWorldEpoch;
 
   RendererPtr m_renderer;
 
@@ -61,6 +70,7 @@ private:
   Vec2F m_parallaxWorldPosition;
 
   float m_preloadTextureChance;
+  RandomSource m_preloadRandom{0x6cb431b9};
 };
 
 }

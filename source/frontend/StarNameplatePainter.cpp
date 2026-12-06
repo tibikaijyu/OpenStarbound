@@ -4,6 +4,7 @@
 #include "StarNametagEntity.hpp"
 #include "StarPlayer.hpp"
 #include "StarGuiContext.hpp"
+#include "StarWorldPainter.hpp"
 
 namespace Star {
 
@@ -26,8 +27,6 @@ NameplatePainter::NameplatePainter() {
 }
 
 void NameplatePainter::update(float dt, WorldClientPtr const& world, WorldCamera const& camera, bool inspectionMode) {
-  m_camera = camera;
-
   Set<EntityId> foundEntities;
   for (auto const& entity : world->query<NametagEntity>(camera.worldScreenRect())) {
     if ((entity->isMaster() && !m_showMasterNames) || !entity->displayNametag())
@@ -39,7 +38,7 @@ void NameplatePainter::update(float dt, WorldClientPtr const& world, WorldCamera
     foundEntities.insert(entity->entityId());
 
     if (!m_entitiesWithNametags.contains(entity->entityId())) {
-      Nametag nametag = {entity->nametag(), entity->statusText(), entity->nametagColor(), 1.0f, entity->entityId()};
+      Nametag nametag = {entity->nametag(), entity->statusText(), entity->nametagColor(), 1.0f, entity->entityId(), {}};
       RectF boundBox = determineBoundBox(Vec2F(), nametag);
       m_nametags.addBubble(Vec2F(), boundBox, std::move(nametag));
     }
@@ -50,7 +49,8 @@ void NameplatePainter::update(float dt, WorldClientPtr const& world, WorldCamera
 
   m_nametags.forEach([&world, &camera, this, inspectionMode](BubbleState<Nametag>& bubbleState, Nametag& nametag) {
     if (auto entity = as<NametagEntity>(world->entity(nametag.entityId))) {
-      bubbleState.idealDestination = camera.worldToScreen(entity->nametagOrigin()) + m_offset * camera.pixelRatio();
+      nametag.worldOrigin = entity->nametagOrigin();
+      bubbleState.idealDestination = camera.worldToScreen(nametag.worldOrigin) + m_offset * camera.pixelRatio();
       bubbleState.boundBox = determineBoundBox(bubbleState.idealDestination, nametag);
 
       nametag.statusText = entity->statusText();
@@ -70,10 +70,15 @@ void NameplatePainter::update(float dt, WorldClientPtr const& world, WorldCamera
   m_nametags.update(dt);
 }
 
-void NameplatePainter::render() {
+void NameplatePainter::clear() {
+  m_entitiesWithNametags.clear();
+  m_nametags.clear();
+}
+
+void NameplatePainter::render(WorldPainter& painter) {
   auto& context = GuiContext::singleton();
 
-  m_nametags.forEach([&context, this](BubbleState<Nametag> const& bubble, Nametag const& nametag) {
+  m_nametags.forEach([&context, &painter, this](BubbleState<Nametag> const& bubble, Nametag const& nametag) {
     if (nametag.opacity == 0.0f)
       return;
 
@@ -82,11 +87,13 @@ void NameplatePainter::render() {
     color.setAlphaF(nametag.opacity);
     setStyle.color = color.toRgba();
 
-    context.renderText(nametag.name, namePosition(bubble.currentPosition));
+    auto anchor = painter.projectEntityAnchor(nametag.entityId, nametag.worldOrigin) + m_offset * painter.camera().pixelRatio();
+    auto position = anchor + (bubble.currentPosition - bubble.idealDestination);
+    context.renderText(nametag.name, namePosition(position));
 
     if (nametag.statusText) {
       context.setTextStyle(m_statusTextStyle).color[3] *= nametag.opacity;
-      context.renderText(*nametag.statusText, statusPosition(bubble.currentPosition));
+      context.renderText(*nametag.statusText, statusPosition(position));
     }
     context.clearTextStyle();
   });

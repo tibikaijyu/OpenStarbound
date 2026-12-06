@@ -8,10 +8,13 @@ ParticleManager::ParticleManager(WorldGeometry const& worldGeometry, ClientTileS
   : m_worldGeometry(worldGeometry), m_undergroundLevel(0.0f), m_tileSectorArray(tileSectorArray) {}
 
 void ParticleManager::add(Particle particle) {
+  particle.previousRenderPosition = particle.position;
   m_particles.push_back(std::move(particle));
 }
 
 void ParticleManager::addParticles(List<Particle> particles) {
+  for (auto& particle : particles)
+    particle.previousRenderPosition = particle.position;
   m_particles.appendAll(std::move(particles));
 }
 
@@ -45,6 +48,7 @@ void ParticleManager::update(float dt, RectF const& cullRegion, float wind) {
     if (!inRegion)
       continue;
 
+    particle.previousRenderPosition = particle.position;
     particle.update(dt, Vec2F(wind, 0));
     Vec2I pos(particle.position.floor());
     TileType tiletype;
@@ -85,6 +89,7 @@ void ParticleManager::update(float dt, RectF const& cullRegion, float wind) {
 
     if (particle.trail && particle.timeToLive >= 0.0f) {
       auto trail = particle;
+      trail.previousRenderPosition = trail.position;
       trail.trail = false;
       trail.timeToLive = 0;
       trail.velocity = {};

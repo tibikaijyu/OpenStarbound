@@ -84,6 +84,7 @@ struct Particle {
   bool fullbright;
 
   Vec2F position;
+  Vec2F previousRenderPosition;
   Vec2F velocity;
   Vec2F finalVelocity;
   Vec2F approach;

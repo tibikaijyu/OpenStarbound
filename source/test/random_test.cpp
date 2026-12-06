@@ -1,8 +1,46 @@
 #include "StarRandom.hpp"
+#include "StarRandomPoint.hpp"
+#include "StarTtlCache.hpp"
 
 #include "gtest/gtest.h"
 
 using namespace Star;
+
+TEST(RandTest, CacheTimestampsLeaveTheSharedStreamAlone) {
+  constexpr uint64_t seed = 31415926;
+  Random::init(seed);
+  RandomSource expected(seed);
+
+  for (int smear : {0, 1000}) {
+    HashTtlCache<int, int> cache(10000, smear);
+    EXPECT_EQ(cache.get(1, [](int key) { return key * 10; }), 10);
+    EXPECT_EQ(Random::randu64(), expected.randu64());
+    auto hit = cache.ptr(1);
+    EXPECT_TRUE(hit && *hit == 10);
+    EXPECT_EQ(Random::randu64(), expected.randu64());
+    cache.set(2, 20);
+    EXPECT_EQ(Random::randu64(), expected.randu64());
+  }
+
+  Random::init();
+}
+
+TEST(RandTest, GeneratingCachedRenderPointsLeavesTheSharedStreamAlone) {
+  constexpr uint64_t seed = 27182818;
+  Random::init(seed);
+  RandomSource expected(seed);
+  Random2dPointGenerator<uint32_t> generator(12345, 8.0f, {2, 3});
+  PolyF area(RectF::withSize({0, 0}, {16, 16}));
+  auto pointData = [](RandomSource& random) { return random.randu32(); };
+
+  auto first = generator.generate(area, pointData);
+  EXPECT_FALSE(first.empty());
+  EXPECT_EQ(Random::randu64(), expected.randu64());
+  EXPECT_EQ(generator.generate(area, pointData), first);
+  EXPECT_EQ(Random::randu64(), expected.randu64());
+
+  Random::init();
+}
 
 TEST(RandTest, All) {
   RandomSource rand(31415926);

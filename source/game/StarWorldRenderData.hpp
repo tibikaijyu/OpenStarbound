@@ -13,26 +13,44 @@
 
 namespace Star {
 
+struct LocalEntityRenderPose {
+  uint64_t generation;
+  Vec2F position;
+  Vec2F offsetToPrevious;
+};
+
 struct EntityDrawables {
+  EntityId entityId = NullEntityId;
+  Maybe<LocalEntityRenderPose> localPose;
   EntityHighlightEffect highlightEffect;
   Map<EntityRenderLayer, List<Drawable>> layers;
 };
 
+struct EntityOverheadBar {
+  EntityId entityId;
+  OverheadBar bar;
+};
+
+struct WorldLightRenderData {
+  Vec2I minPosition;
+  Lightmap map;
+  uint64_t generation = 0;
+};
 
 struct WorldRenderData {
   void clear();
 
+  uint64_t worldEpoch = 0;
+  uint64_t lightingGeneration = 0;
   WorldGeometry geometry;
 
   Vec2I tileMinPosition;
   RenderTileArray tiles;
-  Vec2I lightMinPosition;
-  Lightmap lightMap;
 
   List<EntityDrawables> entityDrawables;
-  List<Particle> const* particles;
+  List<Particle> particles;
 
-  List<OverheadBar> overheadBars;
+  List<EntityOverheadBar> overheadBars;
   List<Drawable> nametags;
 
   List<Drawable> backgroundOverlays;
@@ -51,7 +69,7 @@ inline void WorldRenderData::clear() {
   tiles.resize({0, 0}); // keep reserved
 
   entityDrawables.clear();
-  particles = nullptr;
+  particles.clear();
   overheadBars.clear();
   nametags.clear();
   backgroundOverlays.clear();

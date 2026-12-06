@@ -3,6 +3,7 @@
 #include "StarUniverseServer.hpp"
 #include "StarUniverseClient.hpp"
 #include "StarWorldPainter.hpp"
+#include "StarRenderSnapshot.hpp"
 #include "StarGameTypes.hpp"
 #include "StarMainInterface.hpp"
 #include "StarMainMixer.hpp"
@@ -38,6 +39,7 @@ protected:
 
   virtual void update() override;
   virtual void render() override;
+  virtual void systemResumed() override;
 
   virtual void getAudioData(int16_t* stream, size_t len) override;
 
@@ -97,6 +99,8 @@ private:
   CallbackListenerPtr m_reloadListener;
 
   MainAppState m_state = MainAppState::Startup;
+  enum class FixtureLaunch { Disabled, SinglePlayer, Loopback, WaitingForWorld };
+  FixtureLaunch m_fixtureLaunch = FixtureLaunch::Disabled;
 
   // Valid after applicationInit is called
   MainMixerPtr m_mainMixer;
@@ -117,7 +121,11 @@ private:
   // Valid if main app state > Title
   PlayerPtr m_player;
   WorldPainterPtr m_worldPainter;
-  WorldRenderData m_renderData;
+  RenderSnapshot m_renderSnapshot;
+  uint64_t m_renderTick = 0;
+  bool m_independentRender = false;
+  bool m_interpolateRender = false;
+  bool m_snapshotLightRead = false;
   MainInterfacePtr m_mainInterface;
   
   StringMap<PostProcessGroup> m_postProcessGroups;
@@ -133,6 +141,7 @@ private:
   float m_cameraOffsetDownTime = 0.f;
   Vec2F m_cameraPositionSmoother;
   Vec2F m_cameraSmoothDelta;
+  Maybe<uint64_t> m_cameraWorldEpoch;
   int m_cameraZoomDirection = 0;
 
   unsigned m_framesSkipped = 0;

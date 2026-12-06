@@ -94,6 +94,12 @@ void CellularLightingCalculator::setParameters(Json const& config) {
       );
 }
 
+RectI CellularLightingCalculator::sourceRegion(RectI const& queryRegion, Json const& config) {
+  auto border = ColoredCellularLightArray::borderCells(config.getFloat("spreadMaxAir"),
+      config.getFloat("spreadMaxValue", 1.0), config.getFloat("pointMaxAir"), config.getFloat("pointMaxValue", 1.0));
+  return queryRegion.padded((int)border);
+}
+
 void CellularLightingCalculator::begin(RectI const& queryRegion) {
   m_queryRegion = queryRegion;
   if (m_monochrome) {

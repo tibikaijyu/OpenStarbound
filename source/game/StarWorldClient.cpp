@@ -1,4 +1,5 @@
 #include "StarWorldClient.hpp"
+#include "StarPerformanceTelemetry.hpp"
 #include "StarAssets.hpp"
 #include "StarIterator.hpp"
 #include "StarLogging.hpp"
@@ -27,6 +28,8 @@
 #include "StarUniverseClientLuaBindings.hpp"
 #include "StarCelestialLuaBindings.hpp"
 
+#include <atomic>
+
 namespace Star {
 
 const std::string SECRET_BROADCAST_PUBLIC_KEY = "SecretBroadcastPublicKey";
@@ -49,8 +52,6 @@ WorldClient::WorldClient(PlayerPtr mainPlayer, LuaRootPtr luaRoot, UniverseClien
 
   m_currentStep = 0;
   m_currentTime = 0;
-  m_fullBright = false;
-  m_asyncLighting = false;
   m_worldDimTimer = GameTimer(m_clientConfig.getFloat("worldDimTime"));
   m_worldDimTimer.setDone();
   m_worldDimLevel = 0.0f;
@@ -104,9 +105,6 @@ WorldClient::WorldClient(PlayerPtr mainPlayer, LuaRootPtr luaRoot, UniverseClien
   m_altMusicTrack.setVolume(0, 0, 0);
   m_altMusicActive = false;
 
-  m_stopLightingThread = false;
-  m_pendingLightReady = false;
-
   clearWorld();
 }
 
@@ -157,15 +155,7 @@ WorldClient::WorldClient(ClientSubWorldId subWorldId, UniverseClient* universe) 
 }
 
 WorldClient::~WorldClient() {
-  if (m_lightingThread) {
-    m_stopLightingThread = true;
-    {
-      MutexLocker locker(m_lightingMutex);
-      m_lightingCond.broadcast();
-    }
-
-    m_lightingThread.finish();
-  }
+  stopLightingWorker();
   clearWorld();
 }
 
@@ -535,15 +525,19 @@ WorldClientState& WorldClient::clientState() {
 }
 
 void WorldClient::render(WorldRenderData& renderData, unsigned bufferTiles) {
+  PerformanceTelemetry::Scope trace("cpu.world.render_data");
   if (m_headless)
     return;
   
-  if (!m_lightingThread && m_asyncLighting)
-    m_lightingThread = Thread::invoke("WorldClient::lightingMain", mem_fn(&WorldClient::lightingMain), this);
-
   renderData.clear();
+  renderData.worldEpoch = m_worldEpoch;
+  renderData.lightingGeneration = m_lightingGeneration;
   if (!inWorld())
     return;
+
+  auto* visualEvents = PerformanceTelemetry::enabled() ? &PerformanceTelemetry::visualEventCounters() : nullptr;
+  if (visualEvents)
+    ++visualEvents->worldPreparations;
 
   // If we're dimming the world, then that takes priority
   m_worldDimTimer.tick();
@@ -580,27 +574,17 @@ void WorldClient::render(WorldRenderData& renderData, unsigned bufferTiles) {
   RectI tileRange = window.padded(bufferTiles);
   renderData.tileMinPosition = tileRange.min();
 
-  if (!m_fullBright) {
-    {
-      MutexLocker m_prepLocker(m_lightMapPrepMutex);
-      m_pendingLights = std::move(renderLightSources);
-      m_pendingParticleLights = m_particles->lightSources();
-      m_pendingLightRange = window.padded(1);
-      m_pendingLightReady = true;
-    } //Kae: Padded by one to fix light spread issues at the edges of the frame.
-
-    if (m_asyncLighting)
-      m_lightingCond.signal();
-    else
-      lightingCalc();
-  }
+  // The extra tile keeps light sampling valid at the edges of the frame.
+  if (!m_fullBright)
+    requestLighting(window.padded(1), std::move(renderLightSources));
 
   float pulseAmount = Root::singleton().assets()->json("/highlights.config:interactivePulseAmount").toFloat();
   float pulseRate = Root::singleton().assets()->json("/highlights.config:interactivePulseRate").toFloat();
   float pulseLevel = 1 - pulseAmount * 0.5 * (sin(2 * Constants::pi * pulseRate * Time::monotonicMilliseconds() / 1000.0) + 1);
 
   bool inspecting = m_mainPlayer->inspecting();
-  float inspectionFlickerMultiplier = Random::randf(1 - Root::singleton().assets()->json("/highlights.config:inspectionFlickerAmount").toFloat(), 1);
+  float flickerAmount = Root::singleton().assets()->json("/highlights.config:inspectionFlickerAmount").toFloat();
+  float inspectionFlickerMultiplier = staticRandomFloatRange(1 - flickerAmount, 1, m_worldEpoch, m_currentStep, "inspection");
 
   EntityId playerAimInteractive = NullEntityId;
   if (Root::singleton().configuration()->get("interactiveHighlight").toBool()) {
@@ -644,6 +628,9 @@ void WorldClient::render(WorldRenderData& renderData, unsigned bufferTiles) {
       
 
       EntityDrawables ed;
+      ed.entityId = entity->entityId();
+      if (entity->isMaster())
+        ed.localPose = LocalEntityRenderPose{entity->renderGeneration(), entity->position(), {}};
       for (auto& p : renderCallback.drawables) {
         if (directives) {
           int directiveIndex = unsigned(entity->entityId()) % directives->size();
@@ -676,10 +663,15 @@ void WorldClient::render(WorldRenderData& renderData, unsigned bufferTiles) {
           p.directives.append(directives->get(directiveIndex));
       }
       
+      if (visualEvents) {
+        visualEvents->entityParticles += renderCallback.particles.size();
+        visualEvents->entityAudio += renderCallback.audios.size();
+      }
       m_particles->addParticles(std::move(renderCallback.particles));
       m_samples.appendAll(std::move(renderCallback.audios));
       m_previewTiles.appendAll(std::move(renderCallback.previewTiles));
-      renderData.overheadBars.appendAll(std::move(renderCallback.overheadBars));
+      for (auto& bar : renderCallback.overheadBars)
+        renderData.overheadBars.append({entity->entityId(), std::move(bar)});
 
     }, [](EntityPtr const& a, EntityPtr const& b) {
       return a->entityId() < b->entityId();
@@ -756,8 +748,8 @@ void WorldClient::render(WorldRenderData& renderData, unsigned bufferTiles) {
     }
   }
 
-  renderData.particles = &m_particles->particles();
-  LogMap::set("client_render_particle_count", renderData.particles->size());
+  renderData.particles = m_particles->particles();
+  LogMap::set("client_render_particle_count", renderData.particles.size());
 
   renderData.skyRenderData = m_sky->renderData();
 
@@ -919,7 +911,10 @@ bool WorldClient::fullBright() const {
 }
 
 void WorldClient::setFullBright(bool fullBright) {
-  m_fullBright = fullBright;
+  if (m_fullBright != fullBright) {
+    m_fullBright = fullBright;
+    invalidateLighting();
+  }
 }
 
 bool WorldClient::asyncLighting() const {
@@ -927,6 +922,8 @@ bool WorldClient::asyncLighting() const {
 }
 
 void WorldClient::setAsyncLighting(bool asyncLighting) {
+  if (!asyncLighting)
+    stopLightingWorker();
   m_asyncLighting = asyncLighting;
 }
 
@@ -1013,6 +1010,7 @@ void WorldClient::handleIncomingPackets(List<PacketPtr> const& packets) {
 
     } else if (auto tileArrayUpdate = as<TileArrayUpdatePacket>(packet)) {
       RectI tileRegion = RectI::withSize(tileArrayUpdate->min, Vec2I(tileArrayUpdate->array.size()));
+      m_lightingTiles.invalidate();
 
       // NOTE: We're creating client side sectors on tileArrayUpdate here, and
       // at no other time, and this is sort of a big assumption that
@@ -1097,8 +1095,12 @@ void WorldClient::handleIncomingPackets(List<PacketPtr> const& packets) {
 
     } else if (auto liquidUpdate = as<TileLiquidUpdatePacket>(packet)) {
       m_predictedTiles.remove(liquidUpdate->position);
-      if (ClientTile* tile = m_tileArray->modifyTile(liquidUpdate->position))
-        tile->liquid = liquidUpdate->liquidUpdate.liquidLevel();
+      if (ClientTile* tile = m_tileArray->modifyTile(liquidUpdate->position)) {
+        auto liquid = liquidUpdate->liquidUpdate.liquidLevel();
+        if (tile->liquid.liquid != liquid.liquid || tile->liquid.level != liquid.level)
+          m_lightingTiles.invalidateAt(liquidUpdate->position, m_geometry.width());
+        tile->liquid = liquid;
+      }
 
     } else if (auto giveItem = as<GiveItemPacket>(packet)) {
       if (m_headless) {
@@ -1318,6 +1320,7 @@ WorldClient::ScriptComponentPtr WorldClient::scriptContext(String const& context
 }
 
 void WorldClient::update(float dt) {
+  PerformanceTelemetry::Scope trace("cpu.world.update");
   m_expiryTimer.tick(dt);
   
   if (!inWorld())
@@ -1552,8 +1555,10 @@ void WorldClient::update(float dt) {
 
   auto loadedSectors = m_tileArray->loadedSectors();
   for (auto sector : loadedSectors) {
-    if (!neededSectors.contains(sector))
+    if (!neededSectors.contains(sector)) {
+      m_lightingTiles.invalidate();
       m_tileArray->unloadSector(sector);
+    }
   }
 
   if (m_collisionDebug)
@@ -1711,23 +1716,21 @@ void WorldClient::collectLiquid(List<Vec2I> const& tilePositions, LiquidId liqui
   m_outgoingPackets.append(make_shared<CollectLiquidPacket>(tilePositions, liquidId));
 }
 
-bool WorldClient::waitForLighting(WorldRenderData* renderData) {
-  MutexLocker prepLocker(m_lightMapPrepMutex);
-  MutexLocker lightMapLocker(m_lightMapMutex);
-  if (renderData && !m_lightMap.empty()) {
-    for (auto& previewTile : m_previewTiles) {
-      if (previewTile.updateLight) {
-        Vec2I lightArrayPos(m_geometry.pdiff(previewTile.position[0], m_lightMinPosition[0]), previewTile.position[1] - m_lightMinPosition[1]);
-        if (lightArrayPos[0] >= 0 && lightArrayPos[0] < (int)m_lightMap.width()
-         && lightArrayPos[1] >= 0 && lightArrayPos[1] < (int)m_lightMap.height())
-          m_lightMap.set(lightArrayPos[0], lightArrayPos[1], Color::v3bToFloat(previewTile.light));
-      }
+bool WorldClient::tryTakeLighting(WorldLightRenderData& renderData) {
+  if (!m_lightingResults.tryTake(renderData))
+    return false;
+
+  for (auto const& previewTile : m_previewTiles) {
+    if (previewTile.updateLight) {
+      Vec2I lightArrayPos(m_geometry.pdiff(previewTile.position[0], renderData.minPosition[0]),
+          previewTile.position[1] - renderData.minPosition[1]);
+      if (lightArrayPos[0] >= 0 && lightArrayPos[0] < (int)renderData.map.width()
+          && lightArrayPos[1] >= 0 && lightArrayPos[1] < (int)renderData.map.height())
+        renderData.map.set(lightArrayPos[0], lightArrayPos[1], Color::v3bToFloat(previewTile.light));
     }
-    renderData->lightMap = std::move(m_lightMap);
-    renderData->lightMinPosition = m_lightMinPosition;
-    return true;
   }
-  return false;
+  PerformanceTelemetry::Scope adopted("event.lighting.adopted");
+  return true;
 }
 
 WorldClient::BroadcastCallback& WorldClient::broadcastCallback() {
@@ -1948,70 +1951,82 @@ RpcPromise<InteractAction> WorldClient::interact(InteractRequest const& request)
   return pair.first;
 }
 
-void WorldClient::lightingTileGather() {
-  int64_t start = Time::monotonicMicroseconds();
-  Vec3F environmentLight = m_sky->environmentLight().toRgbF();
-  float undergroundLevel = m_worldTemplate->undergroundLevel();
-  auto liquidsDatabase = Root::singleton().liquidsDatabase();
-  auto materialDatabase = Root::singleton().materialDatabase();
-
-  // Each column in tileEvalColumns is guaranteed to be no larger than the sector size.
-
-  m_tileArray->tileEvalColumnsParallel(m_lightingCalculator.calculationRegion(), [&](Vec2I const& pos, ClientTile const* column, size_t ySize) {
-    size_t baseIndex = m_lightingCalculator.baseIndexFor(pos);
-    for (size_t y = 0; y < ySize; ++y) {
-      auto& tile = column[y];
-      Vec3F light;
-      if (tile.foreground != EmptyMaterialId || tile.foregroundMod != NoModId)
-        light += materialDatabase->radiantLight(tile.foreground, tile.foregroundMod);
-
-      if (tile.liquid.liquid != EmptyLiquidId && tile.liquid.level != 0.0f)
-        light += liquidsDatabase->radiantLight(tile.liquid);
-      if (tile.foregroundLightTransparent) {
-        if (tile.background != EmptyMaterialId || tile.backgroundMod != NoModId)
-          light += materialDatabase->radiantLight(tile.background, tile.backgroundMod);
-        if (tile.backgroundLightTransparent && pos[1] + y > undergroundLevel)
-          light += environmentLight;
-      }
-      m_lightingCalculator.setCellIndex(baseIndex + y, light, !tile.foregroundLightTransparent);
-    }
-  });
-  LogMap::set("client_render_world_async_light_gather", strf(u8"{:05d}\u00b5s", Time::monotonicMicroseconds() - start));
-}
-
-void WorldClient::lightingCalc() {
-  MutexLocker prepLocker(m_lightMapPrepMutex);
-  if (!m_pendingLightReady.load())
-    return;
-  m_pendingLightReady = false;
-  RectI lightRange = m_pendingLightRange;
-  List<LightSource> lights = std::move(m_pendingLights);
-  List<std::pair<Vec2F, Vec3F>> particleLights = std::move(m_pendingParticleLights);
+void WorldClient::requestLighting(RectI const& range, List<LightSource> lights) {
   auto& root = Root::singleton();
   auto configuration = root.configuration();
   bool newLighting = configuration->get("newLighting").optBool().value(true);
-  bool monochrome = configuration->get("monochromeLighting").toBool();
-  m_lightingCalculator.setParameters(root.assets()->json("/lighting.config:lighting").set("pointAdditive", newLighting));
-  m_lightingCalculator.setMonochrome(monochrome);
-  m_lightingCalculator.begin(lightRange);
-  lightingTileGather();
+  LightingRequest request{
+      m_lightingGeneration, range, m_geometry, root.assets()->json("/lighting.config:lighting").set("pointAdditive", newLighting),
+      newLighting, configuration->get("monochromeLighting").toBool(), m_sky->environmentLight().toRgbF(),
+      m_worldTemplate->undergroundLevel(), std::move(lights), m_particles->lightSources(), {}};
 
-  prepLocker.unlock();
+  {
+    PerformanceTelemetry::Scope snapshot("cpu.lighting.snapshot");
+    auto sourceRegion = CellularLightingCalculator::sourceRegion(range, request.parameters);
+    request.snapshot = m_lightingTiles.capture(*m_tileArray, sourceRegion);
+  }
+
+  if (!m_asyncLighting) {
+    lightingCalc(request);
+    return;
+  }
+
+  {
+    MutexLocker locker(m_lightingRequestMutex);
+    m_pendingLighting = std::move(request);
+  }
+  if (!m_lightingThread)
+    m_lightingThread = Thread::invoke("WorldClient::lightingMain", mem_fn(&WorldClient::lightingMain), this);
+  m_lightingCond.signal();
+}
+
+void WorldClient::lightingTileGather(LightingRequest const& request) {
+  int64_t start = Time::monotonicMicroseconds();
+  auto liquidsDatabase = Root::singleton().liquidsDatabase();
+  auto materialDatabase = Root::singleton().materialDatabase();
+
+  for (auto const& column : request.snapshot->columns) {
+    size_t baseIndex = m_lightingCalculator.baseIndexFor(column.position);
+    for (size_t y = 0; y < column.size; ++y) {
+      auto const& tile = request.snapshot->tiles[column.firstTile + y];
+      Vec3F light;
+      if (tile.foreground != EmptyMaterialId || tile.foregroundMod != NoModId)
+        light += materialDatabase->radiantLight(tile.foreground, tile.foregroundMod);
+      if (tile.liquid.liquid != EmptyLiquidId && tile.liquid.level != 0.0f)
+        light += liquidsDatabase->radiantLight(tile.liquid);
+      if (tile.foregroundTransparent) {
+        if (tile.background != EmptyMaterialId || tile.backgroundMod != NoModId)
+          light += materialDatabase->radiantLight(tile.background, tile.backgroundMod);
+        if (tile.backgroundTransparent && column.position[1] + y > request.undergroundLevel)
+          light += request.environmentLight;
+      }
+      m_lightingCalculator.setCellIndex(baseIndex + y, light, !tile.foregroundTransparent);
+    }
+  }
+  LogMap::set("client_render_world_async_light_gather", strf(u8"{:05d}\u00b5s", Time::monotonicMicroseconds() - start));
+}
+
+void WorldClient::lightingCalc(LightingRequest const& request) {
+  PerformanceTelemetry::Scope compute("cpu.lighting.compute");
+  m_lightingCalculator.setMonochrome(request.monochrome);
+  m_lightingCalculator.setParameters(request.parameters);
+  m_lightingCalculator.begin(request.range);
+  lightingTileGather(request);
 
   Vec2I regionMin = m_lightingCalculator.calculationRegion().min();
   auto resolvePosition = [&](Vec2F const& pos) -> Vec2F {
     float xFloor = floor(pos[0]);
-    float xOffset = (float)m_geometry.pdiff((int)xFloor, regionMin[0]) + (pos[0] - xFloor);
+    float xOffset = (float)request.geometry.pdiff((int)xFloor, regionMin[0]) + (pos[0] - xFloor);
     return Vec2F(regionMin[0] + xOffset, pos[1]);
   };
 
-  for (auto const& light : lights) {
+  for (auto const& light : request.lights) {
     Vec2F position = resolvePosition(light.position);
     if (light.type == LightType::Spread)
       m_lightingCalculator.addSpreadLight(position, light.color);
     else {
       if (light.type == LightType::PointAsSpread) {
-        if (!newLighting)
+        if (!request.newLighting)
           m_lightingCalculator.addSpreadLight(position, light.color);
         else { // hybrid (used for auto-converted object lights) - 85% spread, 15% point (* .15 is applied in the calculation code)
           m_lightingCalculator.addSpreadLight(position, light.color * 0.85f);
@@ -2023,30 +2038,53 @@ void WorldClient::lightingCalc() {
     }
   }
 
-  for (auto const& lightPair : particleLights) {
+  for (auto const& lightPair : request.particleLights) {
     Vec2F position = resolvePosition(lightPair.first);
     m_lightingCalculator.addSpreadLight(position, lightPair.second);
   }
 
-  m_lightingCalculator.calculate(m_pendingLightMap);
-  {
-    MutexLocker mapLocker(m_lightMapMutex);
-    m_lightMinPosition = lightRange.min();
-    m_lightMap = std::move(m_pendingLightMap);
-  }
+  WorldLightRenderData result{request.range.min(), {}, request.generation};
+  m_lightingCalculator.calculate(result.map);
+  auto published = m_lightingResults.publish(std::move(result));
+  PerformanceTelemetry::Scope completion(published ? "event.lighting.published" : "event.lighting.discarded");
 }
 
 void WorldClient::lightingMain() {
-  MutexLocker condLocker(m_lightingMutex);
   while (true) {
-    m_lightingCond.wait(m_lightingMutex);
+    MutexLocker locker(m_lightingRequestMutex);
+    while (!m_pendingLighting && !m_stopLightingThread)
+      m_lightingCond.wait(m_lightingRequestMutex);
     if (m_stopLightingThread)
       return;
 
+    auto request = m_pendingLighting.take();
+    locker.unlock();
     int64_t start = Time::monotonicMicroseconds();
-    lightingCalc();
+    lightingCalc(request);
     LogMap::set("client_render_world_async_light_calc", strf(u8"{:05d}\u00b5s", Time::monotonicMicroseconds() - start));
   }
+}
+
+void WorldClient::stopLightingWorker() {
+  if (!m_lightingThread)
+    return;
+
+  {
+    MutexLocker locker(m_lightingRequestMutex);
+    m_stopLightingThread = true;
+    m_pendingLighting.reset();
+  }
+  m_lightingCond.signal();
+  m_lightingThread.finish();
+  m_stopLightingThread = false;
+}
+
+void WorldClient::invalidateLighting() {
+  {
+    MutexLocker locker(m_lightingRequestMutex);
+    m_pendingLighting.reset();
+  }
+  m_lightingGeneration = m_lightingResults.invalidate();
 }
 
 void WorldClient::initWorld(WorldStartPacket const& startPacket) {
@@ -2113,8 +2151,6 @@ void WorldClient::initWorld(WorldStartPacket const& startPacket) {
     m_weatherDomain = layer->domain;
   m_weather.readUpdate(startPacket.weatherData, m_clientState.netCompatibilityRules());
 
-  m_lightingCalculator.setMonochrome(Root::singleton().configuration()->get("monochromeLighting").toBool());
-  m_lightingCalculator.setParameters(assets->json("/lighting.config:lighting"));
   m_lightIntensityCalculator.setParameters(assets->json("/lighting.config:intensity"));
 
   m_inWorld = true;
@@ -2159,6 +2195,8 @@ void WorldClient::initWorld(WorldStartPacket const& startPacket) {
 }
 
 void WorldClient::clearWorld() {
+  static std::atomic<uint64_t> nextWorldEpoch{1};
+  m_worldEpoch = nextWorldEpoch.fetch_add(1, std::memory_order_relaxed);
   for (auto& p : m_scriptContexts)
     p.second->invoke("preUninit");
   
@@ -2174,7 +2212,7 @@ void WorldClient::clearWorld() {
 
   m_scriptContexts.clear();
 
-  waitForLighting();
+  invalidateLighting();
 
   m_currentStep = 0;
   m_currentTime = 0;
@@ -2192,6 +2230,7 @@ void WorldClient::clearWorld() {
   m_worldTemplate.reset();
   m_worldProperties.clear();
 
+  m_lightingTiles.invalidate();
   m_tileArray.reset();
 
   m_damageManager.reset();
@@ -2343,6 +2382,7 @@ bool WorldClient::readNetTile(Vec2I const& pos, NetTile const& netTile, bool upd
   ClientTile* tile = m_tileArray->modifyTile(pos);
   if (!tile)
     return false;
+  WorldLightingTiles::Tile previousLighting(*tile);
 
   if (!m_predictedTiles.empty()) {
     auto findPrediction = m_predictedTiles.find(pos);
@@ -2394,6 +2434,8 @@ bool WorldClient::readNetTile(Vec2I const& pos, NetTile const& netTile, bool upd
   tile->backgroundLightTransparent = materialDatabase->backgroundLightTransparent(tile->background);
   tile->foregroundLightTransparent =
       materialDatabase->foregroundLightTransparent(tile->foreground) && tile->collision != CollisionKind::Dynamic;
+  if (!(previousLighting == WorldLightingTiles::Tile(*tile)))
+    m_lightingTiles.invalidateAt(pos, m_geometry.width());
 
   if (updateCollision)
     dirtyCollision(RectI::withSize(pos, {1, 1}));

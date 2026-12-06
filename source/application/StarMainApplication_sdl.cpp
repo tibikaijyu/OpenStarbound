@@ -2,10 +2,18 @@
 #include "StarLogging.hpp"
 #include "StarSignalHandler.hpp"
 #include "StarTickRateMonitor.hpp"
+#include "StarFixedFrameClock.hpp"
 #include "StarRenderer_opengl.hpp"
 #include "StarTtlCache.hpp"
 #include "StarImage.hpp"
 #include "StarImageProcessing.hpp"
+#include "StarMap.hpp"
+#include "StarPerformanceTelemetry.hpp"
+
+#include <array>
+#include <bitset>
+#include <mutex>
+#include <optional>
 
 #include "SDL3/SDL.h"
 #include "StarPlatformServices_pc.hpp"
@@ -13,7 +21,10 @@
 #ifdef STAR_SYSTEM_WINDOWS
 #include <dwmapi.h>
 #include <objidl.h>
+#include <powerbase.h>
+#include <powrprof.h>
 #include <ShlObj_core.h>
+#include "StarWindowsVSyncPhase.hpp"
 #endif
 
 #include "imgui.h"
@@ -399,6 +410,16 @@ MouseButton mouseButtonFromSdlMouseButton(uint8_t button) {
   }
 }
 
+WindowMode windowModeFromSdlFlags(SDL_WindowFlags flags) {
+  if (flags & SDL_WINDOW_MAXIMIZED)
+    return WindowMode::Maximized;
+  if (flags & SDL_WINDOW_FULLSCREEN)
+    return WindowMode::Fullscreen;
+  if (flags & SDL_WINDOW_BORDERLESS)
+    return WindowMode::Borderless;
+  return WindowMode::Normal;
+}
+
 ControllerAxis controllerAxisFromSdlControllerAxis(uint8_t axis) {
   switch (axis) {
     case SDL_GAMEPAD_AXIS_LEFTX : return ControllerAxis::LeftX;
@@ -436,6 +457,168 @@ ControllerButton controllerButtonFromSdlControllerButton(uint8_t button) {
     case SDL_GAMEPAD_BUTTON_TOUCHPAD : return ControllerButton::Touchpad;
     default: return ControllerButton::Invalid;
   }
+}
+
+namespace {
+
+class PerformanceGpuTimer {
+public:
+  explicit PerformanceGpuTimer(bool enabled) {
+    if (!enabled || !(GLEW_VERSION_3_3 || GLEW_ARB_timer_query))
+      return;
+    GLint bits = 0;
+    glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits);
+    if (bits == 0)
+      return;
+    glGenQueries(m_queries.size(), m_queries.data());
+    m_supported = true;
+  }
+
+  ~PerformanceGpuTimer() {
+    if (m_supported)
+      glDeleteQueries(m_queries.size(), m_queries.data());
+  }
+
+  void begin(std::uint64_t frame) {
+    if (!m_supported)
+      return;
+    auto const index = frame % m_frames.size();
+    if (m_frames[index]) {
+      GLint ready = GL_FALSE;
+      glGetQueryObjectiv(m_queries[2 * index + 1], GL_QUERY_RESULT_AVAILABLE, &ready);
+      if (ready != GL_TRUE)
+        return;
+      GLuint64 start = 0;
+      GLuint64 end = 0;
+      glGetQueryObjectui64v(m_queries[2 * index], GL_QUERY_RESULT, &start);
+      glGetQueryObjectui64v(m_queries[2 * index + 1], GL_QUERY_RESULT, &end);
+      if (end >= start)
+        PerformanceTelemetry::recordGpuTime(*m_frames[index], end - start);
+    }
+    glQueryCounter(m_queries[2 * index], GL_TIMESTAMP);
+    m_frames[index] = frame;
+  }
+
+  void end(std::uint64_t frame) {
+    auto const index = frame % m_frames.size();
+    if (m_supported && m_frames[index] && *m_frames[index] == frame)
+      glQueryCounter(m_queries[2 * index + 1], GL_TIMESTAMP);
+  }
+
+private:
+  std::array<std::optional<std::uint64_t>, 16> m_frames{};
+  std::array<GLuint, 2 * 16> m_queries{};
+  bool m_supported = false;
+};
+
+class FrameSubmissionQueue {
+public:
+  ~FrameSubmissionQueue() { clear(); }
+
+  bool ready(bool allowSynchronousFallback = true) {
+    if (m_synchronous)
+      return allowSynchronousFallback;
+    if (m_count < m_fences.size())
+      return true;
+    auto status = glClientWaitSync(m_fences[m_head], 0, 0);
+    if (status == GL_TIMEOUT_EXPIRED || (status == GL_WAIT_FAILED && !allowSynchronousFallback))
+      return false;
+    if (status == GL_WAIT_FAILED) {
+      useSynchronousFallback();
+    } else {
+      glDeleteSync(m_fences[m_head]);
+      m_head = (m_head + 1) % m_fences.size();
+      --m_count;
+    }
+    return true;
+  }
+
+  void submitted() {
+    if (m_synchronous) {
+      glFinish();
+      return;
+    }
+    auto fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (!fence) {
+      useSynchronousFallback();
+      return;
+    }
+    m_fences[(m_head + m_count) % m_fences.size()] = fence;
+    ++m_count;
+    glFlush();
+  }
+
+private:
+  void clear() {
+    while (m_count) {
+      glDeleteSync(m_fences[m_head]);
+      m_head = (m_head + 1) % m_fences.size();
+      --m_count;
+    }
+  }
+
+  void useSynchronousFallback() {
+    Logger::warn("Application: GPU fence failed; synchronizing frame submissions");
+    glFinish();
+    clear();
+    m_synchronous = true;
+  }
+
+  std::array<GLsync, 2> m_fences{};
+  size_t m_head = 0;
+  size_t m_count = 0;
+  bool m_synchronous = false;
+};
+
+#ifdef STAR_SYSTEM_WINDOWS
+class PowerNotifications {
+public:
+  explicit PowerNotifications(bool enabled) {
+    if (enabled) {
+      DWORD status = PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK, &m_subscription, &m_handle);
+      if (status != ERROR_SUCCESS)
+        Logger::warn("Application: could not register suspend/resume notifications ({})", status);
+    }
+  }
+
+  ~PowerNotifications() {
+    if (m_handle)
+      PowerUnregisterSuspendResumeNotification(m_handle);
+  }
+
+  struct State {
+    bool suspended;
+    std::optional<std::pair<FixedFrameClock::Time, FixedFrameClock::Time>> interval;
+  };
+
+  State poll() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return {m_suspendedAt.has_value(), std::exchange(m_interval, std::nullopt)};
+  }
+
+private:
+  static ULONG CALLBACK notify(void* context, ULONG event, void*) {
+    auto& state = *static_cast<PowerNotifications*>(context);
+    auto now = static_cast<FixedFrameClock::Time>(SDL_GetTicksNS());
+    std::lock_guard<std::mutex> lock(state.m_mutex);
+    if (event == PBT_APMSUSPEND) {
+      if (!state.m_suspendedAt)
+        state.m_suspendedAt = now;
+    } else if ((event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND) && state.m_suspendedAt) {
+      state.m_interval.emplace(*state.m_suspendedAt, now);
+      state.m_suspendedAt.reset();
+    }
+    return ERROR_SUCCESS;
+  }
+
+  std::mutex m_mutex;
+  std::optional<FixedFrameClock::Time> m_suspendedAt;
+  std::optional<std::pair<FixedFrameClock::Time, FixedFrameClock::Time>> m_interval;
+  DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS m_subscription{&notify, this};
+  HPOWERNOTIFY m_handle = nullptr;
+};
+#endif
+
 }
 
 class SdlPlatform {
@@ -600,7 +783,7 @@ public:
     m_windowSize = Vec2U(width, height);
 
     SDL_GL_SwapWindow(m_sdlWindow);
-    setVSyncEnabled(m_windowVSync);
+    setVSyncEnabled(m_windowVSync, m_preferAdaptiveVSync);
 
     SDL_StopTextInput(m_sdlWindow);
 
@@ -641,6 +824,13 @@ public:
     ImGui_ImplSDL3_InitForOpenGL(m_sdlWindow, m_sdlGlContext);
     ImGui_ImplOpenGL3_Init(nullptr);
 
+    // The game and ImGui share one SDL text input session.
+    auto& platformIo = ImGui::GetPlatformIO();
+    platformIo.Platform_ImeUserData = this;
+    platformIo.Platform_SetImeDataFn = [](ImGuiContext*, ImGuiViewport*, ImGuiPlatformImeData* data) {
+      auto platform = static_cast<SdlPlatform*>(ImGui::GetPlatformIO().Platform_ImeUserData);
+      platform->m_imguiImeData = *data;
+    };
   }
 
   ~SdlPlatform() {
@@ -716,64 +906,243 @@ public:
       m_updateTicker.reset();
       m_renderTicker.reset();
 
-      bool quit = false;
-      while (true) {
-        cleanup();
-
-
-        for (auto const& event : processEvents())
-          m_application->processInput(event);
-
-        if (m_platformServices)
-          m_platformServices->update();
-
-        if (m_cursorVisible || m_platformServices->overlayActive())
-          SDL_ShowCursor();
-        else
-          SDL_HideCursor();
-
-
-        ImGui_ImplOpenGL3_NewFrame();
-        ImGui_ImplSDL3_NewFrame();
-
-        int updatesBehind = max<int>(round(m_updateTicker.ticksBehind()), 1);
-        updatesBehind = min<int>(updatesBehind, m_maxFrameSkip + 1);
-        for (int i = 0; i < updatesBehind; ++i) {
-          //since frame-skipping is a thing, we have to begin a new ImGui frame here to prevent duplicate elements made by updates
-          if (i != 0)
-            ImGui::EndFrame();
-          ImGui::NewFrame();
-          m_application->update();
-          m_updateRate = m_updateTicker.tick();
+      bool const trace = PerformanceTelemetry::enabled();
+      PerformanceGpuTimer gpuTimer(trace);
+      FrameSubmissionQueue submissions;
+      std::uint64_t frameId = 0;
+      std::uint64_t tickId = 0;
+      PerformanceTelemetry::Frame frame;
+      auto drawFrame = [&](bool finishImGuiFrame) {
+        if (trace) {
+          frame.id = frameId++;
+          frame.tickId = tickId;
+          frame.render = PerformanceTelemetry::now();
+          if (frame.updateCount == 0)
+            frame.update = frame.render;
+          PerformanceTelemetry::renderCounters() = {};
+          gpuTimer.begin(frame.id);
         }
 
         m_renderer->startFrame();
         m_application->render();
         m_renderer->finishFrame();
 
-        ImGui::Render();
-        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        if (finishImGuiFrame) {
+          ImGui::Render();
+          updateSDLTextInput();
+        }
+        if (auto drawData = ImGui::GetDrawData()) {
+          if (trace)
+            frame.imguiDrawLists = drawData->CmdListsCount;
+          ImGui_ImplOpenGL3_RenderDrawData(drawData);
+        }
+
+        if (trace) {
+          gpuTimer.end(frame.id);
+          frame.swapIntervalKnown = SDL_GL_GetSwapInterval(&frame.swapInterval);
+          frame.targetUpdateHz = m_updateTicker.targetTickRate();
+          frame.submit = PerformanceTelemetry::now();
+        }
+        if (!finishImGuiFrame)
+          submissions.submitted();
+        if (trace)
+          frame.swapBegin = PerformanceTelemetry::now();
         SDL_GL_SwapWindow(m_sdlWindow);
+        if (trace) {
+          frame.swapReturn = PerformanceTelemetry::now();
+          frame.renderCounters = PerformanceTelemetry::renderCounters();
+          frame.visualEvents = PerformanceTelemetry::visualEventCounters();
+          PerformanceTelemetry::recordFrame(frame);
+          PerformanceTelemetry::visualEventCounters() = {};
+          frame = {};
+        }
         m_renderRate = m_renderTicker.tick();
+      };
 
-        if (m_quitRequested) {
+      auto update = [&] {
+        PerformanceTelemetry::Scope updateTiming("cpu.application.update");
+        if (trace) {
+          if (frame.updateCount == 0)
+            frame.update = PerformanceTelemetry::now();
+          ++frame.updateCount;
+          ++tickId;
+        }
+        m_application->update();
+        m_updateRate = m_updateTicker.tick();
+      };
+
+      auto updatePlatformServices = [&] {
+        if (m_platformServices) {
+          m_platformServices->update();
+          if (m_cursorVisible || m_platformServices->overlayActive())
+            SDL_ShowCursor();
+          else
+            SDL_HideCursor();
+        }
+      };
+
+      std::optional<FixedFrameClock> clock;
+      if (m_renderFpsLimit)
+        clock.emplace(SDL_GetTicksNS(), m_updateTicker.targetTickRate(), m_renderFpsLimit);
+      List<InputEvent> pendingInput;
+      Uint64 resumedAt = 0;
+#ifdef STAR_SYSTEM_WINDOWS
+      PowerNotifications powerNotifications(clock.has_value());
+      WindowsVSyncPhase vsyncPhase(clock && m_renderPacing.alignFixedVSyncPhase);
+#endif
+
+      while (true) {
+        if (trace && frame.begin == 0)
+          frame.begin = PerformanceTelemetry::now();
+        cleanup();
+
+#ifdef STAR_SYSTEM_WINDOWS
+        if (clock) {
+          auto [suspended, interval] = powerNotifications.poll();
+          if (interval) {
+            auto [start, end] = *interval;
+            auto elapsed = end - start;
+            resumedAt = static_cast<Uint64>(end);
+            clock->excludeSuspendedTime(start, end);
+            vsyncPhase.reset();
+            pendingInput.clear();
+            m_gameKeys.clear();
+            m_gameMouseButtons.reset();
+            auto& io = ImGui::GetIO();
+            io.ClearEventsQueue();
+            io.ClearInputKeys();
+            io.ClearInputMouse();
+            io.AddFocusEvent((SDL_GetWindowFlags(m_sdlWindow) & SDL_WINDOW_INPUT_FOCUS) != 0);
+            m_application->systemResumed();
+            Logger::info("Application: resumed after {} ms; restarting local render timing", elapsed / 1'000'000);
+            if (trace) {
+              auto stamp = PerformanceTelemetry::now();
+              PerformanceTelemetry::recordSpan("event.system.suspend", stamp - elapsed, stamp);
+            }
+          }
+          if (suspended) {
+            // Windows can leave the main thread runnable before sending the resume callback.
+            SDL_Delay(10);
+            continue;
+          }
+        }
+#endif
+        auto events = processEvents(resumedAt);
+        if (clock)
+          pendingInput.appendAll(std::move(events));
+        else
+          for (auto const& event : events)
+            m_application->processInput(event);
+
+        if (clock) {
+          auto flags = SDL_GetWindowFlags(m_sdlWindow);
+          bool visible = !(flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED));
+          bool focused = (flags & SDL_WINDOW_INPUT_FOCUS) && !(flags & SDL_WINDOW_MINIMIZED);
+          auto renderLimit = focused ? m_renderFpsLimit : m_unfocusedFpsLimit;
+          auto now = static_cast<FixedFrameClock::Time>(SDL_GetTicksNS());
+          auto wasTickPhaseAligned = clock->renderPhaseAligned();
+          clock->setRenderRate(now, renderLimit, m_renderPacing.alignTickPhase && visible && m_swapIntervalOff);
+          if (trace && wasTickPhaseAligned != clock->renderPhaseAligned()) {
+            auto stamp = PerformanceTelemetry::now();
+            PerformanceTelemetry::recordSpan(clock->renderPhaseAligned()
+                ? "event.render.tick_phase_enabled" : "event.render.tick_phase_disabled", stamp, stamp);
+          }
+          auto phaseAllowsPresentation = [&] {
+#ifdef STAR_SYSTEM_WINDOWS
+            if (auto target = vsyncPhase.target(m_sdlWindow, renderLimit, focused, now)) {
+              auto skipped = clock->deferFrame(now, target);
+              if (trace) {
+                frame.skippedRenderSlots += skipped;
+                auto stamp = PerformanceTelemetry::now();
+                PerformanceTelemetry::recordSpan("event.render.phase_deferral_requested", stamp, stamp + (target - now));
+              }
+              return false;
+            }
+#endif
+            return true;
+          };
+          bool submissionReadyBeforeLastTick = false;
+          for (unsigned i = 0; i <= m_maxFrameSkip && clock->tickDue(now); ++i) {
+            for (auto const& event : pendingInput)
+              m_application->processInput(event);
+            pendingInput.clear();
+            updatePlatformServices();
+
+            ImGui_ImplOpenGL3_NewFrame();
+            ImGui_ImplSDL3_NewFrame();
+            ImGui::NewFrame();
+            update();
+            ImGui::Render();
+            updateSDLTextInput();
+
+            clock->finishTick();
+            now = SDL_GetTicksNS();
+            int swapInterval = 0;
+            if (m_renderPacing.presentDuringCatchup && visible && i < m_maxFrameSkip && clock->frameDue(now)
+                && clock->exactlyOneTickDue(now) && SDL_GL_GetSwapInterval(&swapInterval)
+                && swapInterval >= -1 && swapInterval <= 1
+                && submissions.ready(/*allowSynchronousFallback=*/false) && phaseAllowsPresentation()) {
+              // The due tick keeps its deadline and executes on the next pass.
+              submissionReadyBeforeLastTick = true;
+              break;
+            }
+          }
+          if (clock->frameDue(now) && (submissionReadyBeforeLastTick || phaseAllowsPresentation())) {
+            m_application->setRenderInterpolation(clock->interpolation(now));
+            auto skippedSlots = clock->beginFrame(now);
+            if (trace) {
+              frame.skippedRenderSlots += skippedSlots;
+              frame.overdueTickNs = max(frame.overdueTickNs, clock->overdueTickNs(now));
+              frame.targetRenderFps = renderLimit;
+            }
+            if (submissionReadyBeforeLastTick || submissions.ready()) {
+              if (trace && submissionReadyBeforeLastTick) {
+                auto stamp = PerformanceTelemetry::now();
+                PerformanceTelemetry::recordSpan("event.render.yielded_last_catchup_tick", stamp, stamp);
+              }
+              drawFrame(false);
+            } else if (trace) {
+              ++frame.gpuQueueSkips;
+            }
+          }
+        } else {
+          updatePlatformServices();
+          ImGui_ImplOpenGL3_NewFrame();
+          ImGui_ImplSDL3_NewFrame();
+
+          int updatesBehind = max<int>(round(m_updateTicker.ticksBehind()), 1);
+          updatesBehind = min<int>(updatesBehind, m_maxFrameSkip + 1);
+          for (int i = 0; i < updatesBehind; ++i) {
+            if (i != 0)
+              ImGui::EndFrame();
+            ImGui::NewFrame();
+            update();
+          }
+          drawFrame(true);
+        }
+
+        if (m_quitRequested)
           Logger::info("Application: quit requested");
-          quit = true;
-        }
-
-        if (m_signalHandler.interruptCaught()) {
+        bool interrupted = m_signalHandler.interruptCaught();
+        if (interrupted)
           Logger::info("Application: Interrupt caught");
-          quit = true;
-        }
-
-        if (quit) {
+        if (m_quitRequested || interrupted) {
           Logger::info("Application: quitting...");
           break;
         }
 
-        int64_t spareMilliseconds = round(m_updateTicker.spareTime() * 1000);
-        if (spareMilliseconds > 0)
-          Thread::sleepPrecise(spareMilliseconds);
+        if (clock) {
+          auto remaining = clock->nextDeadline() - static_cast<FixedFrameClock::Time>(SDL_GetTicksNS());
+          if (remaining >= static_cast<FixedFrameClock::Time>(SDL_NS_PER_MS)) {
+            SDL_WaitEventTimeout(nullptr, static_cast<int>(remaining / SDL_NS_PER_MS));
+          } else if (remaining > 0) {
+            SDL_DelayNS(remaining);
+          }
+        } else {
+          int64_t spareMilliseconds = round(m_updateTicker.spareTime() * 1000);
+          if (spareMilliseconds > 0)
+            Thread::sleepPrecise(spareMilliseconds);
+        }
       }
     } catch (std::exception const& e) {
       Logger::error("Application: exception thrown!");
@@ -786,6 +1155,8 @@ public:
     } catch (std::exception const& e) {
       Logger::error("Application: threw exception during shutdown: {}", outputException(e, true));
     }
+    if (!PerformanceTelemetry::finish())
+      Logger::warn("Performance telemetry could not write its output");
 
     SDL_CloseAudioDevice(SDL_GetAudioStreamDevice(m_sdlAudioOutputStream));
     m_SdlControllers.clear();
@@ -841,6 +1212,17 @@ private:
       parent->m_updateTicker.setTargetTickRate(targetUpdateRate);
     }
 
+    bool setRenderFpsLimit(unsigned focusedFps, unsigned unfocusedFps, RenderPacingOptions options) override {
+      if (focusedFps && !(GLEW_VERSION_3_2 || GLEW_ARB_sync)) {
+        Logger::warn("Application: independent rendering requires OpenGL sync objects; using the legacy loop");
+        return false;
+      }
+      parent->m_renderFpsLimit = focusedFps;
+      parent->m_unfocusedFpsLimit = unfocusedFps;
+      parent->m_renderPacing = options;
+      return true;
+    }
+
     void setUpdateTrackWindow(float updateTrackWindow) override {
       parent->m_updateTicker.setWindow(updateTrackWindow);
     }
@@ -852,37 +1234,45 @@ private:
     }
 
     void setFullscreenWindow(Vec2U fullScreenResolution) override {
-      if (parent->m_windowMode != WindowMode::Fullscreen || parent->m_windowSize != fullScreenResolution) {
-        int currentDisplayIndex = SDL_GetDisplayForWindow(parent->m_sdlWindow);
+      if (parent->m_windowMode == WindowMode::Fullscreen && parent->m_windowSize == fullScreenResolution)
+        return;
 
-        SDL_DisplayMode closestDisplayMode;
-        if (SDL_GetClosestFullscreenDisplayMode(currentDisplayIndex, (int)fullScreenResolution[0], (int)fullScreenResolution[1], 0.f, true, &closestDisplayMode)) {
-          if (SDL_SetWindowFullscreenMode(parent->m_sdlWindow, &closestDisplayMode)) {
-            if (parent->m_windowMode == WindowMode::Fullscreen)
-              SDL_SetWindowFullscreen(parent->m_sdlWindow, 0);
-            else if (parent->m_windowMode == WindowMode::Borderless)
-              SDL_SetWindowBordered(parent->m_sdlWindow, true);
-            else if (parent->m_windowMode == WindowMode::Maximized)
-              SDL_RestoreWindow(parent->m_sdlWindow);
+      auto window = parent->m_sdlWindow;
+      auto currentDisplay = SDL_GetDisplayForWindow(window);
+      SDL_DisplayMode closestDisplayMode;
+      if (!SDL_GetClosestFullscreenDisplayMode(currentDisplay, (int)fullScreenResolution[0], (int)fullScreenResolution[1], 0.f, true, &closestDisplayMode)) {
+        Logger::warn("Application: no fullscreen mode for {}x{}: {}", fullScreenResolution[0], fullScreenResolution[1], SDL_GetError());
+        parent->notifyWindowModeChanged();
+        return;
+      }
+      if (!SDL_SetWindowFullscreenMode(window, &closestDisplayMode)) {
+        Logger::warn("Application: could not select fullscreen mode {}x{}: {}", closestDisplayMode.w, closestDisplayMode.h, SDL_GetError());
+        parent->notifyWindowModeChanged();
+        return;
+      }
 
-            parent->m_windowMode = WindowMode::Fullscreen;
-            SDL_SetWindowFullscreen(parent->m_sdlWindow, SDL_WINDOW_FULLSCREEN);
-          } else {
-            Logger::warn("Failed to set resolution {}, {}", (unsigned)closestDisplayMode.w, (unsigned)closestDisplayMode.h);
-          }
-        } else {
-          Logger::warn("Unable to set requested display resolution {}, {}", (int)fullScreenResolution[0], (int)fullScreenResolution[1]);
-        }
+      if (parent->m_windowMode == WindowMode::Fullscreen)
+        SDL_SetWindowFullscreen(window, false);
+      else if (parent->m_windowMode == WindowMode::Borderless)
+        SDL_SetWindowBordered(window, true);
+      else if (parent->m_windowMode == WindowMode::Maximized)
+        SDL_RestoreWindow(window);
 
-        if (auto displayMode = SDL_GetWindowFullscreenMode(parent->m_sdlWindow)) {
-          parent->m_windowSize = {(unsigned)displayMode->w, (unsigned)displayMode->h};
+      if (!SDL_SetWindowFullscreen(window, true)) {
+        Logger::warn("Application: could not enter fullscreen at {}x{}: {}", closestDisplayMode.w, closestDisplayMode.h, SDL_GetError());
+        parent->notifyWindowModeChanged();
+        return;
+      }
+      parent->m_windowMode = WindowMode::Fullscreen;
 
-          // call these manually since no SDL_WindowEvent is triggered when changing between fullscreen resolutions for some reason
-          parent->m_renderer->setScreenSize(parent->m_windowSize);
-          parent->m_application->windowChanged(parent->m_windowMode, parent->m_windowSize);
-        } else {
-          Logger::error("Couldn't get window display mode!");
-        }
+      if (auto displayMode = SDL_GetWindowFullscreenMode(window)) {
+        parent->m_windowSize = {(unsigned)displayMode->w, (unsigned)displayMode->h};
+
+        // call these manually since no SDL_WindowEvent is triggered when changing between fullscreen resolutions for some reason
+        parent->m_renderer->setScreenSize(parent->m_windowSize);
+        parent->m_application->windowChanged(parent->m_windowMode, parent->m_windowSize);
+      } else {
+        Logger::error("Couldn't get window display mode!");
       }
     }
 
@@ -955,10 +1345,11 @@ private:
     }
     #endif
 
-    void setVSyncEnabled(bool vSync) override {
-      if (parent->m_windowVSync != vSync) {
-        parent->setVSyncEnabled(vSync);
+    void setVSyncEnabled(bool vSync, bool preferAdaptive) override {
+      if (parent->m_windowVSync != vSync || parent->m_preferAdaptiveVSync != preferAdaptive) {
+        parent->setVSyncEnabled(vSync, preferAdaptive);
         parent->m_windowVSync = vSync;
+        parent->m_preferAdaptiveVSync = preferAdaptive;
       }
     }
 
@@ -983,30 +1374,11 @@ private:
     }
 
     void setAcceptingTextInput(bool acceptingTextInput) override {
-      if (acceptingTextInput != parent->m_acceptingTextInput) {
-        if (acceptingTextInput)
-          SDL_StartTextInput(parent->m_sdlWindow);
-        else
-          SDL_StopTextInput(parent->m_sdlWindow);
-
-        parent->m_acceptingTextInput = acceptingTextInput;
-      }
+      parent->m_acceptingTextInput = acceptingTextInput;
     }
 
     void setTextArea(Maybe<pair<RectI, int>> area) override {
-      if (parent->m_textInputArea == area)
-        return;
-      parent->m_textInputArea = area;
-      if (area) {
-        RectI& r = area->first;
-        SDL_Rect rect{
-          r.xMin(), (int)parent->m_windowSize.y() - r.yMax(),
-          r.width(), r.height()
-        };
-        SDL_SetTextInputArea(parent->m_sdlWindow, &rect, area->second);
-      } else {
-        SDL_SetTextInputArea(parent->m_sdlWindow, NULL, 0);
-      }
+      parent->m_textInputArea = std::move(area);
     }
 
     AudioFormat enableAudio() override {
@@ -1071,28 +1443,84 @@ private:
     SdlPlatform* parent;
   };
 
-  List<InputEvent> processEvents() {
+  enum class TextInputOwner { None, Game, ImGui };
+
+  void updateSDLTextInput() {
+    auto owner = TextInputOwner::None;
+    if (m_imguiImeData.WantVisible || m_imguiImeData.WantTextInput)
+      owner = TextInputOwner::ImGui;
+    else if (m_acceptingTextInput)
+      owner = TextInputOwner::Game;
+
+    bool const active = SDL_TextInputActive(m_sdlWindow);
+    if (owner == TextInputOwner::None) {
+      if (active)
+        SDL_StopTextInput(m_sdlWindow);
+      m_textInputOwner = owner;
+      return;
+    }
+
+    bool const ownerChanged = owner != m_textInputOwner;
+    if (!active) {
+      if (!SDL_StartTextInput(m_sdlWindow))
+        return;
+    } else if (ownerChanged && m_textInputOwner != TextInputOwner::None) {
+      SDL_ClearComposition(m_sdlWindow);
+    }
+    m_textInputOwner = owner;
+
+    Maybe<pair<RectI, int>> area;
+    if (owner == TextInputOwner::ImGui && m_imguiImeData.WantVisible) {
+      auto const& pos = m_imguiImeData.InputPos;
+      area = make_pair(RectI::withSize({int(pos.x), int(pos.y)}, {1, max(1, int(m_imguiImeData.InputLineHeight))}), 0);
+    } else if (owner == TextInputOwner::Game && m_textInputArea) {
+      auto const& [rect, cursor] = *m_textInputArea;
+      area = make_pair(RectI::withSize({rect.xMin(), int(m_windowSize.y()) - rect.yMax()}, rect.size()), cursor);
+    }
+
+    if (!active || ownerChanged || area != m_appliedTextInputArea) {
+      bool applied;
+      if (area) {
+        auto const& [rect, cursor] = *area;
+        SDL_Rect sdlRect{rect.xMin(), rect.yMin(), rect.width(), rect.height()};
+        applied = SDL_SetTextInputArea(m_sdlWindow, &sdlRect, cursor);
+      } else {
+        applied = SDL_SetTextInputArea(m_sdlWindow, nullptr, 0);
+      }
+      if (applied)
+        m_appliedTextInputArea = std::move(area);
+    }
+  }
+
+  void notifyWindowModeChanged() {
+    m_windowMode = windowModeFromSdlFlags(SDL_GetWindowFlags(m_sdlWindow));
+    m_application->windowChanged(m_windowMode, m_windowSize);
+  }
+
+  static bool isResumeSensitiveEvent(Uint32 type) {
+    return (type >= SDL_EVENT_KEY_DOWN && type <= SDL_EVENT_TEXT_INPUT)
+        || type == SDL_EVENT_TEXT_EDITING_CANDIDATES
+        || (type >= SDL_EVENT_MOUSE_MOTION && type <= SDL_EVENT_MOUSE_WHEEL)
+        || (type >= SDL_EVENT_GAMEPAD_AXIS_MOTION && type <= SDL_EVENT_GAMEPAD_BUTTON_UP)
+        || type == SDL_EVENT_WINDOW_FOCUS_GAINED || type == SDL_EVENT_WINDOW_FOCUS_LOST;
+  }
+
+  List<InputEvent> processEvents(Uint64 resumedAt) {
     List<InputEvent> inputEvents;
 
     ImGuiIO& io = ImGui::GetIO();
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
+      // SDL event timestamps and the power callback both use SDL_GetTicksNS().
+      if (event.common.timestamp < resumedAt && isResumeSensitiveEvent(event.type))
+        continue;
       SDL_ConvertEventToRenderCoordinates(SDL_GetRenderer(m_sdlWindow), &event);
-      ImGui_ImplSDL3_ProcessEvent(&event);
+      bool const imguiOwnsText = m_textInputOwner == TextInputOwner::ImGui;
+      if (event.type != SDL_EVENT_TEXT_INPUT || imguiOwnsText)
+        ImGui_ImplSDL3_ProcessEvent(&event);
       Maybe<InputEvent> starEvent;
       if (event.type == SDL_EVENT_WINDOW_MAXIMIZED || event.type == SDL_EVENT_WINDOW_RESTORED) {
-        auto windowFlags = SDL_GetWindowFlags(m_sdlWindow);
-
-        if (windowFlags & SDL_WINDOW_MAXIMIZED)
-          m_windowMode = WindowMode::Maximized;
-        else if (windowFlags & SDL_WINDOW_FULLSCREEN)
-          m_windowMode = WindowMode::Fullscreen;
-        else if (windowFlags & SDL_WINDOW_BORDERLESS)
-          m_windowMode = WindowMode::Borderless;
-        else
-          m_windowMode = WindowMode::Normal;
-
-        m_application->windowChanged(m_windowMode, m_windowSize);
+        notifyWindowModeChanged();
       } else if (event.type == SDL_EVENT_WINDOW_RESIZED || event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
         m_windowSize = Vec2U(event.window.data1, event.window.data2);
         m_renderer->setScreenSize(m_windowSize);
@@ -1103,30 +1531,33 @@ private:
         m_displayScale = SDL_GetWindowDisplayScale(m_sdlWindow);
       }
 #endif
-      else if (event.type == SDL_EVENT_KEY_DOWN && (!io.WantCaptureKeyboard || !io.WantTextInput)) {
-        if (!event.key.repeat) {
+      else if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) {
+        // Keep the game's key mapping from the press even if capture or the keyboard layout changes.
+        auto keyIdentity = std::pair<SDL_Scancode, SDL_Keycode>{event.key.scancode,
+          event.key.scancode == SDL_SCANCODE_UNKNOWN ? event.key.key : SDLK_UNKNOWN};
+        if (event.type == SDL_EVENT_KEY_UP) {
+          if (auto key = m_gameKeys.maybeTake(keyIdentity))
+            starEvent.set(KeyUpEvent{*key});
+        } else if (!event.key.repeat && !io.WantCaptureKeyboard && !imguiOwnsText) {
           auto key = keyFromSdlKeyCode(event.key.key);
           if (!key)
             key = keyFromSdlScancode(event.key.scancode);
-          if (key)
+          if (key && m_gameKeys.emplace(keyIdentity, *key).second)
             starEvent.set(KeyDownEvent{*key, keyModsFromSdlKeyMods(event.key.mod)});
         }
-      } else if (event.type == SDL_EVENT_KEY_UP) {
-        auto key = keyFromSdlKeyCode(event.key.key);
-        if (!key)
-          key = keyFromSdlScancode(event.key.scancode);
-        if (key)
-          starEvent.set(KeyUpEvent{*key});
-      } else if (event.type == SDL_EVENT_TEXT_INPUT && !io.WantTextInput) {
+      } else if (event.type == SDL_EVENT_TEXT_INPUT && m_textInputOwner == TextInputOwner::Game) {
         starEvent.set(TextInputEvent{String(event.text.text)});
       } else if (event.type == SDL_EVENT_MOUSE_MOTION) {
         starEvent.set(MouseMoveEvent{
           {event.motion.xrel, -event.motion.yrel},
           {event.motion.x, (int)m_windowSize[1] - event.motion.y}});
       } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && !io.WantCaptureMouse) {
+        m_gameMouseButtons.set(event.button.button);
         starEvent.set(MouseButtonDownEvent{mouseButtonFromSdlMouseButton(event.button.button),
           {event.button.x, (int)m_windowSize[1] - event.button.y}});
-      } else if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && !io.WantCaptureMouse) {
+      } else if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && m_gameMouseButtons.test(event.button.button)) {
+        // Keep the release paired with the game press even if ImGui now captures the mouse.
+        m_gameMouseButtons.reset(event.button.button);
         starEvent.set(MouseButtonUpEvent{mouseButtonFromSdlMouseButton(event.button.button),
           {event.button.x, (int)m_windowSize[1] - event.button.y}});
       } else if (event.type == SDL_EVENT_MOUSE_WHEEL && !io.WantCaptureMouse) {
@@ -1174,19 +1605,20 @@ private:
     }
   }
 
-  void setVSyncEnabled(bool vsyncEnabled) {
-    if (vsyncEnabled) {
-      // If VSync is requested, try for late swap tearing first, then fall back
-      // to regular VSync
-      Logger::info("Application: Enabling adaptive VSync");
-      if (!SDL_GL_SetSwapInterval(-1)) {
-        Logger::info("Application: Enabling adaptive VSync, falling back to full VSync");
-        SDL_GL_SetSwapInterval(1);
-      }
-    } else {
-      Logger::info("Application: Disabling VSync");
-      SDL_GL_SetSwapInterval(0);
+  void setVSyncEnabled(bool vsyncEnabled, bool preferAdaptive) {
+    int requested = vsyncEnabled ? (preferAdaptive ? -1 : 1) : 0;
+    if (!SDL_GL_SetSwapInterval(requested)) {
+      Logger::warn("Application: could not set swap interval {}: {}", requested, SDL_GetError());
+      if (requested == -1 && !SDL_GL_SetSwapInterval(1))
+        Logger::warn("Application: could not fall back to swap interval 1: {}", SDL_GetError());
     }
+    int actual = 0;
+    auto known = SDL_GL_GetSwapInterval(&actual);
+    m_swapIntervalOff = known && actual == 0;
+    if (known)
+      Logger::info("Application: OpenGL swap interval {} (requested {})", actual, requested);
+    else
+      Logger::warn("Application: could not read the effective swap interval: {}", SDL_GetError());
   }
 
   inline static const size_t MaxCursorSize = 128;
@@ -1311,6 +1743,10 @@ private:
   float m_updateRate = 0.0f;
   TickRateMonitor m_renderTicker = TickRateMonitor(1.0f);
   float m_renderRate = 0.0f;
+  unsigned m_renderFpsLimit = 0;
+  unsigned m_unfocusedFpsLimit = 30;
+  RenderPacingOptions m_renderPacing;
+  bool m_swapIntervalOff = false;
 
   SDL_Window* m_sdlWindow = nullptr;
   SDL_GLContext m_sdlGlContext = nullptr;
@@ -1320,6 +1756,9 @@ private:
   std::vector<uint8_t> m_audioInputData;
   std::vector<uint8_t> m_audioOutputData;
   Maybe<pair<RectI, int>> m_textInputArea;
+  Maybe<pair<RectI, int>> m_appliedTextInputArea;
+  ImGuiPlatformImeData m_imguiImeData;
+  TextInputOwner m_textInputOwner = TextInputOwner::None;
 
   typedef std::unique_ptr<SDL_Gamepad, decltype(&SDL_CloseGamepad)> SDLGameControllerUPtr;
   StableHashMap<int, SDLGameControllerUPtr> m_SdlControllers;
@@ -1341,9 +1780,12 @@ private:
 
   Vec2U m_windowSize = {800, 600};
   WindowMode m_windowMode = WindowMode::Normal;
+  Map<std::pair<SDL_Scancode, SDL_Keycode>, Key> m_gameKeys;
+  std::bitset<256> m_gameMouseButtons; // Indexed by SDL's Uint8 button IDs.
 
   String m_windowTitle = "Starbound";
   bool m_windowVSync = true;
+  bool m_preferAdaptiveVSync = true;
   unsigned m_maxFrameSkip = 5;
   bool m_cursorVisible = true;
   bool m_cursorHardware = true;

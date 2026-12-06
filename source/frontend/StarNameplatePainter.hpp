@@ -9,13 +9,15 @@ namespace Star {
 
 STAR_CLASS(WorldClient);
 STAR_CLASS(NameplatePainter);
+STAR_CLASS(WorldPainter);
 
 class NameplatePainter {
 public:
   NameplatePainter();
 
   void update(float dt, WorldClientPtr const& world, WorldCamera const& camera, bool inspectionMode);
-  void render();
+  void render(WorldPainter& painter);
+  void clear();
 
 private:
   struct Nametag {
@@ -24,6 +26,7 @@ private:
     Vec3B color;
     float opacity;
     EntityId entityId;
+    Vec2F worldOrigin;
   };
 
   TextPositioning namePosition(Vec2F bubblePosition) const;
@@ -38,8 +41,6 @@ private:
   TextStyle m_textStyle;
   TextStyle m_statusTextStyle;
   float m_opacityBoost;
-
-  WorldCamera m_camera;
 
   Set<EntityId> m_entitiesWithNametags;
   BubbleSeparator<Nametag> m_nametags;

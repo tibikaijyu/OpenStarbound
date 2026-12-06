@@ -65,6 +65,7 @@ public:
   // The border around the target lighting array where initial lighting / light
   // source data is required.  Based on parameters.
   size_t borderCells() const;
+  static size_t borderCells(float spreadMaxAir, float spreadMaxValue, float pointMaxAir, float pointMaxValue);
 
   // Begin a new calculation, setting internal storage to new width and height
   // (if these are the same as last time this is cheap).  Always clears all
@@ -221,7 +222,12 @@ void CellularLightArray<LightTraits>::setParameters(unsigned spreadPasses, float
 
 template <typename LightTraits>
 size_t CellularLightArray<LightTraits>::borderCells() const {
-  return (size_t)ceil(max(0.0f, max(m_spreadMaxAir*m_spreadMaxValue, m_pointMaxAir*m_pointMaxValue)));
+  return borderCells(m_spreadMaxAir, m_spreadMaxValue, m_pointMaxAir, m_pointMaxValue);
+}
+
+template <typename LightTraits>
+size_t CellularLightArray<LightTraits>::borderCells(float spreadMaxAir, float spreadMaxValue, float pointMaxAir, float pointMaxValue) {
+  return (size_t)ceil(max(0.0f, max(spreadMaxAir * spreadMaxValue, pointMaxAir * pointMaxValue)));
 }
 
 template <typename LightTraits>

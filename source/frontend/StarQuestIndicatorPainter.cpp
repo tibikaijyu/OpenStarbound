@@ -4,6 +4,7 @@
 #include "StarQuestManager.hpp"
 #include "StarWorldClient.hpp"
 #include "StarUniverseClient.hpp"
+#include "StarWorldPainter.hpp"
 
 namespace Star {
 
@@ -17,18 +18,14 @@ AnimationPtr indicatorAnimation(String indicatorPath) {
 }
 
 void QuestIndicatorPainter::update(float dt, WorldClientPtr const& world, WorldCamera const& camera) {
-  m_camera = camera;
-
   Set<EntityId> foundIndicators;
   for (auto const& entity : world->query<Entity>(camera.worldScreenRect())) {
     auto indicator = m_client->questManager()->getQuestIndicator(entity);
     if (!indicator) continue;
 
     foundIndicators.insert(entity->entityId());
-    Vec2F screenPos = camera.worldToScreen(indicator->worldPosition);
-
     if (auto currentIndicator = m_indicators.ptr(entity->entityId())) {
-      currentIndicator->screenPos = screenPos;
+      currentIndicator->worldPosition = indicator->worldPosition;
       if (currentIndicator->indicatorName == indicator->indicatorImage) {
         currentIndicator->animation->update(dt);
       } else {
@@ -38,7 +35,7 @@ void QuestIndicatorPainter::update(float dt, WorldClientPtr const& world, WorldC
     } else {
       m_indicators[entity->entityId()] = Indicator {
           entity->entityId(),
-          screenPos,
+          indicator->worldPosition,
           indicator->indicatorImage,
           indicatorAnimation(indicator->indicatorImage)
         };
@@ -54,13 +51,17 @@ Drawable QuestIndicatorPainter::Indicator::render(float pixelRatio) const {
   return animation->drawable(pixelRatio);
 }
 
-void QuestIndicatorPainter::render() {
+void QuestIndicatorPainter::clear() {
+  m_indicators.clear();
+}
+
+void QuestIndicatorPainter::render(WorldPainter& painter) {
   auto& context = GuiContext::singleton();
 
   for (auto const& indicator : m_indicators.values()) {
-    Drawable drawable = indicator.render(m_camera.pixelRatio());
+    Drawable drawable = indicator.render(painter.camera().pixelRatio());
     drawable.fullbright = true;
-    context.drawDrawable(drawable, Vec2F(indicator.screenPos), 1, Vec4B(255, 255, 255, 255));
+    context.drawDrawable(drawable, painter.projectEntityAnchor(indicator.entityId, indicator.worldPosition), 1, Vec4B(255, 255, 255, 255));
   }
 }
 

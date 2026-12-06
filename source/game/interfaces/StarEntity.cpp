@@ -1,7 +1,10 @@
 #include "StarEntity.hpp"
+
 #include "StarWorld.hpp"
 #include "StarDamageManager.hpp"
 #include "StarNetCompatibility.hpp"
+
+#include <atomic>
 
 namespace Star {
 
@@ -38,12 +41,17 @@ void Entity::init(World* world, EntityId entityId, EntityMode mode, ConnectionId
   m_entityMode = mode;
   m_entityId = entityId;
   m_originConnection = originConnection;
+  if (mode == EntityMode::Master) {
+    static std::atomic<uint64_t> nextRenderGeneration{1};
+    m_renderGeneration = nextRenderGeneration.fetch_add(1, std::memory_order_relaxed);
+  }
 }
 
 void Entity::uninit() {
   m_world = nullptr;
   m_entityMode = {};
   m_entityId = NullEntityId;
+  m_renderGeneration = 0;
 }
 
 pair<ByteArray, uint64_t> Entity::writeNetState(uint64_t, NetCompatibilityRules) {

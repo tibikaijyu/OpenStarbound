@@ -819,8 +819,15 @@ void MainInterface::update(float dt) {
 
   updateCursor();
 
-  m_nameplatePainter->update(dt, m_client->worldClient(), m_worldPainter->camera(), m_client->worldClient()->interactiveHighlightMode());
-  m_questIndicatorPainter->update(dt, m_client->worldClient(), m_worldPainter->camera());
+  auto world = m_client->worldClient();
+  if (!m_worldOverlayEpoch || *m_worldOverlayEpoch != world->worldEpoch()) {
+    m_worldOverlayEpoch = world->worldEpoch();
+    m_nameplatePainter->clear();
+    m_questIndicatorPainter->clear();
+    m_chatBubbleManager->clear();
+  }
+  m_nameplatePainter->update(dt, world, m_worldPainter->camera(), world->interactiveHighlightMode());
+  m_questIndicatorPainter->update(dt, world, m_worldPainter->camera());
 
   m_chatBubbleManager->setCamera(m_worldPainter->camera());
   if (auto worldClient = m_client->worldClient()) {
@@ -876,9 +883,9 @@ void MainInterface::renderInWorldElements() {
     return;
 
   m_guiContext->clearTextStyle();
-  m_questIndicatorPainter->render();
-  m_nameplatePainter->render();
-  m_chatBubbleManager->render();
+  m_questIndicatorPainter->render(*m_worldPainter);
+  m_nameplatePainter->render(*m_worldPainter);
+  m_chatBubbleManager->render(*m_worldPainter);
 }
 
 void MainInterface::render() {

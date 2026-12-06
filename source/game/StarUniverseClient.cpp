@@ -1,4 +1,5 @@
 #include "StarUniverseClient.hpp"
+#include "StarPerformanceTelemetry.hpp"
 #include "StarLexicalCast.hpp"
 #include "StarJsonExtra.hpp"
 #include "StarLogging.hpp"
@@ -314,7 +315,10 @@ void UniverseClient::update(float dt) {
     }
   }
 
-  m_connection->receive();
+  {
+    PerformanceTelemetry::Scope receiveTiming("network.client.receive_pump");
+    m_connection->receive();
+  }
   try {
     handlePackets(m_connection->pull());
   }
@@ -410,7 +414,10 @@ void UniverseClient::update(float dt) {
   if (!celestialRequests.empty())
     m_connection->pushSingle(make_shared<CelestialRequestPacket>(std::move(celestialRequests)));
 
-  m_connection->send();
+  {
+    PerformanceTelemetry::Scope sendTiming("network.client.send_pump");
+    m_connection->send();
+  }
 
   if (Time::monotonicMilliseconds() >= m_storageTriggerDeadline) {
     if (m_mainPlayer) {

@@ -12,6 +12,7 @@ STAR_CLASS(GuiContext);
 STAR_CLASS(AssetTextureGroup);
 STAR_CLASS(WorldClient);
 STAR_CLASS(ChatBubbleManager);
+STAR_CLASS(WorldPainter);
 
 class ChatBubbleManager {
 public:
@@ -22,7 +23,8 @@ public:
   void addChatActions(List<ChatAction> chatActions, bool silent = false);
 
   void update(float dt, WorldClientPtr world);
-  void render();
+  void render(WorldPainter& painter);
+  void clear();
 
 private:
   typedef tuple<String, Vec2F> BubbleImage;
@@ -31,6 +33,7 @@ private:
   struct Bubble {
     EntityId entity;
     String text;
+    Vec2F position;
     Json config;
     float age;
     List<BubbleImage> backgroundImages;
@@ -52,7 +55,7 @@ private:
 
   // Calculate the alpha for a speech bubble based on distance from player to
   // edge of screen
-  uint8_t calcDistanceFadeAlpha(Vec2F bubbleScreenPosition, StoredFunctionPtr fadeFunction) const;
+  uint8_t calcDistanceFadeAlpha(Vec2F bubbleScreenPosition, float screenWidth, StoredFunctionPtr fadeFunction) const;
 
   // Text sizes and wrap widths are stored unscaled, in interface pixels. These
   // turn them into screen pixels for the given interface scale.

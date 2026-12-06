@@ -51,9 +51,10 @@ public:
   // Returns how many frames have been skipped.
   virtual unsigned framesSkipped() const;
 
-  // Will be called at updateRate hz, or more or less depending on settings and
-  // performance.  update() is always prioritized over render().
+  // Called at the presentation rate. A frame can follow zero or more updates.
   virtual void render();
+  void setRenderInterpolation(float fraction) { m_renderInterpolation = fraction; }
+  virtual void systemResumed();
 
   // Will be called *from a different thread* to retrieve audio data (if audio
   // is playing). Default implementation simply fills the buffer with silence.
@@ -66,9 +67,13 @@ public:
   ApplicationControllerPtr const& appController() const;
   RendererPtr const& renderer() const;
 
+protected:
+  float renderInterpolation() const { return m_renderInterpolation; }
+
 private:
   ApplicationControllerPtr m_appController;
   RendererPtr m_renderer;
+  float m_renderInterpolation = 1.0f;
 };
 
 inline ApplicationControllerPtr const& Application::appController() const {

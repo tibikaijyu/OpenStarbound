@@ -123,6 +123,9 @@ public:
 
   void setParameters(Json const& config);
 
+  // The input region can be determined without allocating a calculator buffer.
+  static RectI sourceRegion(RectI const& queryRegion, Json const& config);
+
   // Call 'begin' to start a calculation for the given region
   void begin(RectI const& queryRegion);
 

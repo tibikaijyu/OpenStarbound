@@ -211,6 +211,7 @@ private:
   NameplatePainterPtr m_nameplatePainter;
   QuestIndicatorPainterPtr m_questIndicatorPainter;
   ChatBubbleManagerPtr m_chatBubbleManager;
+  Maybe<uint64_t> m_worldOverlayEpoch;
 
   bool m_disableHud = false;
 

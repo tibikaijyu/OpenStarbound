@@ -8,6 +8,7 @@
 #include "StarPlayer.hpp"
 #include "StarTools.hpp"
 #include "StarAssets.hpp"
+#include "StarStaticRandom.hpp"
 
 namespace Star {
 
@@ -67,15 +68,20 @@ void WirePane::renderWire(Vec2F from, Vec2F to, Color baseColor) {
   if (m_worldClient->isTileProtected(Vec2I::floor(from)) || m_worldClient->isTileProtected(Vec2I::floor(to)))
     return;
 
+  auto visualStep = Time::monotonicMicroseconds() / 16'667;
+  auto seed = staticRandomU64(from.x(), from.y(), to.x(), to.y(), visualStep, "wire");
   from = m_worldPainter->camera().worldToScreen(from);
   to = m_worldPainter->camera().worldToScreen(to);
 
-  auto rangeRand = [&](float dev, float min, float max) {
-    return clamp<float>(Random::nrandf(dev, max), min, max);
+  auto rangeRand = [&](float dev, float min, float max, unsigned channel) {
+    float sample = std::max(staticRandomFloat(seed, channel, 0u), 1.0f / 16'777'216);
+    float angle = 2 * Constants::pi * staticRandomFloat(seed, channel, 1u);
+    float normal = std::sqrt(-2 * std::log(sample)) * std::cos(angle);
+    return clamp<float>(max + dev * normal, min, max);
   };
 
-  float lineThickness = m_worldPainter->camera().pixelRatio() * rangeRand(m_beamWidthDev, m_minBeamWidth, m_maxBeamWidth);
-  float beamTransparency = rangeRand(m_beamTransDev, m_minBeamTrans, m_maxBeamTrans);
+  float lineThickness = m_worldPainter->camera().pixelRatio() * rangeRand(m_beamWidthDev, m_minBeamWidth, m_maxBeamWidth, 0);
+  float beamTransparency = rangeRand(m_beamTransDev, m_minBeamTrans, m_maxBeamTrans, 1);
   baseColor.setAlphaF(baseColor.alphaF() * beamTransparency);
   Color innerStripe = baseColor;
   innerStripe.setValue(1 - (1 - innerStripe.value()) / m_innerBrightnessScale);

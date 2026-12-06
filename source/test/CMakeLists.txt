@@ -17,6 +17,7 @@ SET (star_core_tests_SOURCES
       algorithm_test.cpp
       block_allocator_test.cpp
       blocks_along_line_test.cpp
+      asset_path_test.cpp
       btree_database_test.cpp
       btree_test.cpp
       byte_array_test.cpp
@@ -26,6 +27,7 @@ SET (star_core_tests_SOURCES
       container_test.cpp
       encode_test.cpp
       file_test.cpp
+      fixed_frame_clock_test.cpp
       hash_test.cpp
       host_address_test.cpp
       ref_ptr_test.cpp
@@ -49,6 +51,7 @@ SET (star_core_tests_SOURCES
       small_vector_test.cpp
       sha_test.cpp
       shell_parse.cpp
+      spatial_hash_test.cpp
       string_test.cpp
       strong_typedef_test.cpp
       thread_test.cpp
@@ -72,6 +75,9 @@ SET (star_game_tests_SOURCES
       function_test.cpp
       item_test.cpp
       mod_storage_test.cpp
+      performance_quest_fixture_test.cpp
+      player_storage_test.cpp
+      render_snapshot_test.cpp
       root_test.cpp
       server_test.cpp
       spawn_test.cpp
@@ -85,8 +91,42 @@ SET (star_game_tests_SOURCES
 ADD_EXECUTABLE (game_tests
   $<TARGET_OBJECTS:star_extern> $<TARGET_OBJECTS:star_core> $<TARGET_OBJECTS:star_base> $<TARGET_OBJECTS:star_game>
   ${star_game_tests_SOURCES})
+TARGET_INCLUDE_DIRECTORIES(game_tests PRIVATE ../rendering)
 TARGET_LINK_LIBRARIES (game_tests ${STAR_EXT_LIBS})
 ADD_TEST (NAME game_tests WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} COMMAND ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/game_tests)
 
 SET_TESTS_PROPERTIES(core_tests PROPERTIES
                      LABELS "NoAssets")
+
+IF(STAR_BUILD_GUI)
+  ADD_EXECUTABLE (text_input_owner_test EXCLUDE_FROM_ALL
+    $<TARGET_OBJECTS:star_extern> $<TARGET_OBJECTS:star_core> $<TARGET_OBJECTS:star_application>
+    text_input_owner_test.cpp)
+  TARGET_INCLUDE_DIRECTORIES (text_input_owner_test PRIVATE ../application)
+  TARGET_LINK_LIBRARIES (text_input_owner_test ${STAR_EXT_LIBS} ${STAR_EXT_GUI_LIBS})
+  IF(STAR_SYSTEM_WINDOWS)
+    TARGET_LINK_LIBRARIES (text_input_owner_test PowrProf Imm32)
+  ENDIF()
+
+  ADD_EXECUTABLE (fixed_frame_input_test EXCLUDE_FROM_ALL
+    $<TARGET_OBJECTS:star_extern> $<TARGET_OBJECTS:star_core> $<TARGET_OBJECTS:star_application>
+    fixed_frame_input_test.cpp)
+  TARGET_INCLUDE_DIRECTORIES (fixed_frame_input_test PRIVATE ../application)
+  TARGET_LINK_LIBRARIES (fixed_frame_input_test ${STAR_EXT_LIBS} ${STAR_EXT_GUI_LIBS})
+  IF(STAR_SYSTEM_WINDOWS)
+    TARGET_LINK_LIBRARIES (fixed_frame_input_test PowrProf)
+
+    ADD_EXECUTABLE (fixed_frame_resume_test EXCLUDE_FROM_ALL
+      $<TARGET_OBJECTS:star_extern> $<TARGET_OBJECTS:star_core> $<TARGET_OBJECTS:star_application>
+      fixed_frame_resume_test.cpp)
+    TARGET_INCLUDE_DIRECTORIES (fixed_frame_resume_test PRIVATE ../application)
+    TARGET_LINK_LIBRARIES (fixed_frame_resume_test ${STAR_EXT_LIBS} ${STAR_EXT_GUI_LIBS})
+  ENDIF()
+
+  ADD_EXECUTABLE (renderer_upload_test EXCLUDE_FROM_ALL
+    $<TARGET_OBJECTS:star_extern> $<TARGET_OBJECTS:star_core>
+    ../application/StarRenderer.cpp ../application/StarRenderer_opengl.cpp
+    renderer_upload_test.cpp)
+  TARGET_INCLUDE_DIRECTORIES (renderer_upload_test PRIVATE ../application)
+  TARGET_LINK_LIBRARIES (renderer_upload_test ${STAR_EXT_LIBS} ${STAR_EXT_GUI_LIBS})
+ENDIF()

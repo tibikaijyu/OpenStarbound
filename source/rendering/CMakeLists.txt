@@ -14,6 +14,7 @@ SET (star_rendering_HEADERS
       StarDrawablePainter.hpp
       StarEnvironmentPainter.hpp
       StarFontTextureGroup.hpp
+      StarRenderSnapshot.hpp
       StarTextPainter.hpp
       StarTilePainter.hpp
       StarWorldPainter.hpp

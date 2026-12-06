@@ -173,6 +173,7 @@ SET (star_game_HEADERS
     StarWorldLayout.hpp
     StarWorldParameters.hpp
     StarWorldRenderData.hpp
+    StarWorldLightingTiles.hpp
     StarWorldServer.hpp
     StarWorldServerThread.hpp
     StarWorldStorage.hpp
@@ -439,6 +440,7 @@ SET (star_game_SOURCES
     StarWiring.cpp
     StarWorldCamera.cpp
     StarWorldClient.cpp
+    StarWorldLightingTiles.cpp
     StarWorldClientThread.cpp
     StarWorldClientState.cpp
     StarWorldGeneration.cpp

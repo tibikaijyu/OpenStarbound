@@ -43,6 +43,11 @@ void InterpolationTracker::receiveTimeUpdate(double remoteStep) {
   m_lastTimeUpdate = remoteStep;
 }
 
+void InterpolationTracker::resetClock() {
+  m_lastTimeUpdate.reset();
+  m_predictedTime.reset();
+}
+
 void InterpolationTracker::update(double newLocalTime) {
   double dt = newLocalTime - m_currentTime;
   m_currentTime = newLocalTime;

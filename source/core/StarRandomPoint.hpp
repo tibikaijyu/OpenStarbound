@@ -52,8 +52,6 @@ auto Random2dPointGenerator<PointData, DataType>::generate(Poly const& area, Poi
   PointSet finalResult;
   // VT: Reserve space for worst case scenario, this gives ~2x speedup
   finalResult.reserve(sectorCount * m_densityRange[1]); 
-  RandomSource sectorRandomness;
-
   for (int64_t x = sectorXMin; x <= sectorXMax; ++x) {
     for (int64_t y = sectorYMin; y <= sectorYMax; ++y) {
       auto sector = Rect::withSize({x * m_cellSize, y * m_cellSize}, Point::filled(m_cellSize));
@@ -62,7 +60,7 @@ auto Random2dPointGenerator<PointData, DataType>::generate(Poly const& area, Poi
 
       finalResult.appendAll(m_cache.get(Point(x, y), [&](Point const&) {
           PointSet sectorResult;
-          sectorRandomness.init(staticRandomU64(m_seed, x, y));
+          RandomSource sectorRandomness(staticRandomU64(m_seed, x, y));
           unsigned max = sectorRandomness.randInt(m_densityRange[0], m_densityRange[1]);
           for (unsigned i = 0; i < max; ++i) {
             Point pointPos = Point(x + (DataType)sectorRandomness.randd(), y + (DataType)sectorRandomness.randd()) * m_cellSize;

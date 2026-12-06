@@ -23,6 +23,7 @@ public:
   void setCenterWorldPosition(Vec2F position, bool force = false);
   // Returns the actual camera position.
   Vec2F centerWorldPosition() const;
+  Vec2F rawCenterWorldPosition() const { return m_rawWorldCenter; }
 
   // Transforms world coordinates into one set of screen coordinates.  Since
   // the world is non-euclidean, one world coordinate can transform to
@@ -55,7 +56,11 @@ private:
 };
 
 inline void WorldCamera::setScreenSize(Vec2U screenSize) {
+  if (m_screenSize == screenSize)
+    return;
   m_screenSize = screenSize;
+  if (!m_worldGeometry.isNull())
+    setCenterWorldPosition(m_rawWorldCenter, true);
 }
 
 inline Vec2U WorldCamera::screenSize() const {
@@ -67,7 +72,10 @@ inline void WorldCamera::setTargetPixelRatio(float targetPixelRatio) {
 }
 
 inline void WorldCamera::setPixelRatio(float pixelRatio) {
+  bool const changed = m_pixelRatio != pixelRatio;
   m_pixelRatio = m_targetPixelRatio = pixelRatio;
+  if (changed && !m_worldGeometry.isNull())
+    setCenterWorldPosition(m_rawWorldCenter, true);
 }
 
 inline float WorldCamera::pixelRatio() const {
