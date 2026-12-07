@@ -45,7 +45,7 @@ def windows_affinity_probe(mask):
     return read
 
 
-def run(directory, timeout, hold_seconds, affinity_mask=None, stop_file=None):
+def run(directory, timeout, hold_seconds, affinity_mask=None, stop_file=None, pid_file=None):
     manifest = json.loads((directory / "fixture.json").read_text(encoding="utf-8"))
     binary = Path(manifest["binary"]["path"])
     config = manifest["config"]
@@ -76,6 +76,9 @@ def run(directory, timeout, hold_seconds, affinity_mask=None, stop_file=None):
                     result["affinity_mask_hex"] = f"{observed:X}"
                     if observed != affinity_mask:
                         raise ValueError("The server did not inherit the requested process affinity")
+                if pid_file is not None:
+                    with pid_file.open("x", encoding="ascii") as receipt:
+                        print(child.pid, file=receipt)
                 deadline = time.monotonic() + timeout
                 while time.monotonic() < deadline and child.poll() is None:
                     marker = f"listening for incoming TCP connections on {address[0]}:{address[1]}"
@@ -123,8 +126,9 @@ if __name__ == "__main__":
     parser.add_argument("--affinity-mask", type=lambda value: int(value, 16),
                         help="Apply a hexadecimal Windows process affinity mask at launch")
     parser.add_argument("--stop-file", type=Path, help="Shut down the staged server when this file appears")
+    parser.add_argument("--pid-file", type=Path, help="Record the launched server PID for process sampling")
     args = parser.parse_args()
     if args.hold_seconds < 0:
         parser.error("Hold seconds must be non-negative")
     raise SystemExit(0 if run(args.directory.resolve(strict=True), args.timeout, args.hold_seconds,
-                              args.affinity_mask, args.stop_file) else 1)
+                              args.affinity_mask, args.stop_file, args.pid_file) else 1)
