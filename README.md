@@ -19,9 +19,15 @@ Starbound 1.4.4 をベースに開発された OpenStarbound のフォークで�
 
 ## ダウンロードと導入
 
-1. [このフォークのリリース](https://github.com/tibikaijyu/OpenStarbound/releases) から、OSとCPUに合った配布ファイルを選びます。WindowsではインストーラーとクライアントZIPを選べます。専用サーバーを立てる場合は、WindowsとLinuxではサーバー用の配布ファイルを使います。macOS版には専用サーバーも入っています。
-2. インストールまたは展開したら、所有している Starbound の `assets/packed.pak` を OpenStarbound の `assets/` にコピーします。標準の楽器曲も使う場合は、元の `assets/user/` をコピーします。
-3. OpenStarbound を起動します。セーブや設定を引き継ぐ場合は `storage/` を、手動で導入したMODを引き継ぐ場合は `mods/` をコピーできます。Steamを起動した状態で OpenStarbound を起動すると、購読済みの Steam Workshop MODが読み込まれます。
+[このフォークのリリース](https://github.com/tibikaijyu/OpenStarbound/releases) から、OSとCPUに合った配布ファイルを選びます。WindowsとLinuxには専用サーバー用のZIPもあります。macOS版には専用サーバーが入っています。
+
+**引き継ぎ機能付き Windows インストーラー**では、Steam ライブラリから Starbound の場所を見つけ、初回に `assets/packed.pak` をコピーします。自動検出できないときは、`assets/` が入っている Starbound のフォルダーを指定してください。`packed.pak` が配置済みで引き継ぐ項目がなければ、空欄のまま更新できます。
+
+「Starbound データの引き継ぎ」で、セーブ、ゲーム設定、手動導入した MOD、楽器曲を個別に選べます。引き継ぎの前に両方のゲームを終了してください。置き換え前の OpenStarbound データは、インストール先の `Starbound-import-backup-*` に残ります。移行後の進行は、各ゲームの保存先に記録されます。
+
+**ZIP版**では、展開後に Starbound の `assets/packed.pak` を OpenStarbound の `assets/` にコピーします。引き継ぎたい項目に応じて `storage/`、`mods/`、`assets/user/` もコピーできます。
+
+OpenStarbound を Steam の起動中に開くと、購読済みの Steam Workshop MOD が読み込まれます。
 
 上流版の配布先は [OpenStarbound公式リリース](https://github.com/OpenStarbound/OpenStarbound/releases/latest) です。
 

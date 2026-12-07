@@ -18,14 +18,14 @@ By a truly unbelievable coincidence, I was out for a walk when I saw a small pac
 You must own Starbound for the game assets. The code is worked on whenever I rarely feel like it. Contributions are welcome!
 
 ## Installation
-### Download the [latest stable release](https://github.com/OpenStarbound/OpenStarbound/releases/latest).
+### Download a [release from this fork](https://github.com/tibikaijyu/OpenStarbound/releases).
 The latest stable release is recommended, as the nightly build can have bugs.
 
-At the moment, you must copy the game assets (**packed.pak**) from your normal Starbound install to the OpenStarbound assets directory before playing. Optionally copy the `user` folder in the same directory as `packed.pak` to move the vanilla playable instrument songs over.
+The **Windows installer with import support** finds Starbound in your Steam libraries and copies `assets/packed.pak` when OpenStarbound needs it. If detection fails, select the Starbound folder containing `assets/`. You can leave the folder blank when updating an installation that already has `packed.pak` and needs no data import.
 
-OpenStarbound is a separate installation/executable than Starbound. You can copy your `storage` folder from Starbound to transfer your save data and settings. Launching OpenStarbound with Steam open will load your subscribed Steam mods. If you have any locally installed non-Steam mods, you may want to copy the `mods` folder as well.
+On the **Import Starbound data** page, you can choose saves, game settings, locally installed mods, and instrument songs independently. Close both games before importing. Setup keeps any replaced OpenStarbound data in a `Starbound-import-backup-*` folder inside the installation. Each game saves future progress to its own folder.
 
-An installer is available for Windows. otherwise, extract the client/server zip for your platform and copy the game assets (packed.pak) to the OpenStarbound assets folder.
+When using a **ZIP distribution**, extract it and copy `assets/packed.pak` from a Starbound installation you own to the OpenStarbound `assets/` folder. You can also copy `storage/`, `mods/`, and `assets/user/` to bring across saves and settings, local mods, and instrument songs. Launch OpenStarbound with Steam running to load your subscribed Steam Workshop mods.
 
 </details>
 <details>

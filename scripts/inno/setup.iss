@@ -23,7 +23,7 @@ OutputBaseFilename=OpenStarbound-Windows-Installer
 SetupIconFile=scripts\inno\openstarbound.ico
 Compression=lzma2/ultra64
 SolidCompression=yes
-ArchitecturesInstallIn64BitMode=x64
+ArchitecturesInstallIn64BitMode=x64os
 SetupArchitecture=x64
 WizardStyle=modern
 WizardImageAlphaFormat=premultiplied
@@ -31,14 +31,57 @@ WizardSmallImageFile=scripts\inno\small.bmp
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
+
+[CustomMessages]
+english.StarboundSource=Starbound installation
+english.StarboundSourceDescription=Choose the folder that contains your copy of Starbound.
+english.StarboundSourceHelp=Setup copies assets\packed.pak when OpenStarbound needs it. If that file is already installed and you have no data to import, you can leave this field blank.
+english.StarboundImport=Import Starbound data
+english.StarboundImportDescription=Choose the data to copy into OpenStarbound.
+english.StarboundImportHelp=Setup keeps replaced OpenStarbound data in a dated backup folder. Steam Workshop subscriptions are loaded by the game when Steam is running.
+english.ImportSaves=Characters, ships, worlds and mod save data
+english.ImportSettings=Game settings
+english.ImportMods=Locally installed mods
+english.ImportSongs=Instrument songs
+english.StarboundSourceRequired=Choose a Starbound folder that contains assets\packed.pak.
+english.StarboundSeparate=Choose separate installation folders for Starbound and OpenStarbound.
+english.ImportMissing=The selected Starbound installation has no data for "%1".
+english.ImportCloseGames=Close Starbound and OpenStarbound before importing game data, then try again.
+english.ImportCopyTitle=Copying Starbound data
+english.ImportCopyError=Setup could not copy and verify %1.
+english.ImportFolderError=Setup could not create %1.
+english.ImportLinkError=Setup cannot copy or replace a redirected path: %1
+english.ImportMoveError=Setup could not move %1.
+english.ImportBackupHelp=The backup is in %1.
+japanese.StarboundSource=Starbound のインストール先
+japanese.StarboundSourceDescription=お持ちの Starbound のフォルダーを選択してください。
+japanese.StarboundSourceHelp=OpenStarbound に assets\packed.pak が必要な場合は自動でコピーします。配置済みで引き継ぐデータがない場合は、空欄のまま進めます。
+japanese.StarboundImport=Starbound データの引き継ぎ
+japanese.StarboundImportDescription=OpenStarbound にコピーするデータを選択してください。
+japanese.StarboundImportHelp=置き換える OpenStarbound の既存データは日付付きのフォルダーに退避します。Steam Workshop の購読 MOD は、Steam の起動中にゲームが読み込みます。
+japanese.ImportSaves=キャラクター、船、ワールド、MOD のセーブデータ
+japanese.ImportSettings=ゲーム設定
+japanese.ImportMods=手動で導入した MOD
+japanese.ImportSongs=楽器曲
+japanese.StarboundSourceRequired=assets\packed.pak がある Starbound のフォルダーを選択してください。
+japanese.StarboundSeparate=Starbound と OpenStarbound には、互いに独立したフォルダーを選択してください。
+japanese.ImportMissing=選択した Starbound のフォルダーに「%1」のデータがありません。
+japanese.ImportCloseGames=Starbound と OpenStarbound を終了してから、引き継ぎをやり直してください。
+japanese.ImportCopyTitle=Starbound のデータをコピー中
+japanese.ImportCopyError=%1 のコピーまたは照合に失敗しました。
+japanese.ImportFolderError=%1 を作成できませんでした。
+japanese.ImportLinkError=リンク先のパスにはコピーや置き換えを行えません。%1
+japanese.ImportMoveError=%1 を移動できませんでした。
+japanese.ImportBackupHelp=バックアップの保存先は %1 です。
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
 Source: "windows\win\{#AppExeName}"; DestDir: "{app}\win\"; Flags: ignoreversion
-Source: "windows\*"; Excludes: "*.pdb"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "windows\*.pdb"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs setntfscompression
+Source: "windows\*"; Excludes: "*.pdb,\assets\packed.pak,\assets\user,\storage\*,\mods\*,\logs\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "windows\win\*.pdb"; DestDir: "{app}\win"; Flags: ignoreversion setntfscompression
 ; NOTE: Don't use "Flags: ignoreversion" on any shared system files
 
 [Dirs]
@@ -46,14 +89,17 @@ Name: "{app}"; Permissions: users-modify
 
 [Icons]
 ; Client
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\win\{#AppExeName}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\win\{#AppExeName}"; Tasks: desktopicon
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\win\{#AppExeName}"; WorkingDir: "{app}\win"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\win\{#AppExeName}"; WorkingDir: "{app}\win"; Tasks: desktopicon
 ; Server
-Name: "{autoprograms}\{#AppName} Server"; Filename: "{app}\win\{#AppServerExeName}"
-Name: "{autodesktop}\{#AppName} Server"; Filename: "{app}\win\{#AppServerExeName}"; Tasks: desktopicon
+Name: "{autoprograms}\{#AppName} Server"; Filename: "{app}\win\{#AppServerExeName}"; WorkingDir: "{app}\win"
+Name: "{autodesktop}\{#AppName} Server"; Filename: "{app}\win\{#AppServerExeName}"; WorkingDir: "{app}\win"; Tasks: desktopicon
 
 [InstallDelete]
 Type: files; Name: "{app}\win\SDL2.dll"
 
 [Run]
-Filename: "{app}\win\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\win\{#AppExeName}"; WorkingDir: "{app}\win"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent; Check: StarboundDataReady
+
+[Code]
+#include "starbound-data.iss"
