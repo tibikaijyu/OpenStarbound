@@ -1,6 +1,7 @@
 #include "StarTextComposition.hpp"
 
 #include "gtest/gtest.h"
+#include <climits>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
