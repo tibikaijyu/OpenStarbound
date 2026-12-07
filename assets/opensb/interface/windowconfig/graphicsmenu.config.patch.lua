@@ -43,11 +43,15 @@ function patch(config)
   for i = 1, 50 do config.cameraSpeedList[i] = i / 10 end
 
   -- Create the interface scale widgets
-  shift(clone(layout, "zoomLabel", "interfaceScaleLabel"), 0, 28).value = "INTERFACE SCALE"
+  shift(clone(layout, "zoomLabel", "interfaceScaleLabel"), 0, 28).value = "UI SIZE"
   shift(clone(layout, "zoomSlider", "interfaceScaleSlider"), 0, 28)
   shift(clone(layout, "zoomValueLabel", "interfaceScaleValueLabel"), 0, 28)
   config.interfaceScaleList = {0} -- 0 = AUTO!
   for i = 1, 17 do config.interfaceScaleList[i + 1] = 0.75 + i / 4 end
+
+  shift(clone(layout, "interfaceScaleLabel", "cpuWorkersLabel"), 100).value = "SHARED CPU WORKERS"
+  shift(clone(layout, "interfaceScaleSlider", "cpuWorkersSlider"), 100)
+  shift(clone(layout, "interfaceScaleValueLabel", "cpuWorkersValueLabel"), 100)
   
   -- shift up all checkboxes
   for _,k in next, {"fullscreen","borderless","monochrome","interactiveHighlight","speechBubble","textureLimit","multiTexture"} do
@@ -68,13 +72,11 @@ function patch(config)
   shift(clone(layout, "multiTextureLabel", "hdrLabel"), 0, -22).value = "HDR"
   shift(clone(layout, "multiTextureCheckbox", "hdrCheckbox"), 0, -22)
   
-  -- Create shader menu button
-  shift(moveto(clone(layout, "accept", "showShadersMenu"), layout.interfaceScaleSlider), 112, -2).caption = "Shaders"
-  
-
   shift(layout.title, 0, 24+upshift)
   shift(layout.resLabel, 0, 28+upshift)
   shift(layout.resSlider, 0, 28+upshift)
   shift(layout.resValueLabel, 0, 28+upshift)
+
+  shift(moveto(clone(layout, "accept", "showShadersMenu"), layout.resValueLabel), 40, -5).caption = "Shaders"
   return config
 end

@@ -91,6 +91,42 @@ TEST(PerformanceScheduler, ParallelResultsRetainInputOrderAndFailures) {
   }
 }
 
+TEST(PerformanceScheduler, ResizePreservesQueuedAndRunningJobsAcrossSerialMode) {
+  std::promise<void> started;
+  std::promise<void> release;
+  auto released = release.get_future();
+  Scheduler scheduler(0);
+  auto slow = request(1, 0, 8, [&](auto const&) -> std::any {
+    started.set_value();
+    released.wait_for(std::chrono::seconds(2));
+    return 10;
+  });
+  ASSERT_EQ(scheduler.submit(slow), Scheduler::Submission::Accepted);
+  ASSERT_EQ(scheduler.submit(request(1, 1, 8, [](auto const&) { return std::any(20); })), Scheduler::Submission::Accepted);
+
+  scheduler.setWorkerCount(1);
+  EXPECT_EQ(scheduler.workerCount(), 1u);
+  ASSERT_EQ(started.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  auto resize = std::async(std::launch::async, [&] { scheduler.setWorkerCount(0); });
+  EXPECT_EQ(resize.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+  release.set_value();
+  resize.get();
+
+  EXPECT_EQ(scheduler.workerCount(), 0u);
+  EXPECT_EQ(scheduler.usage().activeWorkers, 0u);
+  auto results = scheduler.pollCompleted(Scheduler::Kind::Terrain);
+  ASSERT_EQ(results.size(), 2u);
+  EXPECT_EQ(std::any_cast<int>(results[0].result), 10);
+  EXPECT_EQ(std::any_cast<int>(results[1].result), 20);
+  EXPECT_EQ(scheduler.usage().reservedBytes, 0u);
+
+  ASSERT_EQ(scheduler.submit(request(1, 2, 8, [](auto const&) { return std::any(30); })), Scheduler::Submission::Accepted);
+  EXPECT_EQ(scheduler.runSerial(1), 1u);
+  scheduler.setWorkerCount(3);
+  EXPECT_EQ(scheduler.workerCount(), 3u);
+  EXPECT_TRUE(scheduler.tryRunBatch(3, 8, [](size_t) {}));
+}
+
 TEST(PerformanceScheduler, CancellingWorldRetiresRunningAndQueuedJobs) {
   std::promise<void> started;
   std::promise<void> release;

@@ -74,7 +74,11 @@ With independent rendering, `performance.render.presentDuringCatchup` can presen
 
 Set `performance.render.tickPhaseAlignment` to `true` to move render deadlines half a render period away from the fixed tick deadlines. This applies when the window is visible, the effective swap interval is 0, and the active render cap is an integer multiple of the update rate with at least two render slots per tick. For example, 240 FPS at 60 updates per second uses a render offset of about 2.08 ms. Tick deadlines stay on the existing schedule. The default is `false`. Use `--tick-phase-alignment` in a benchmark fixture and check the `event.render.tick_phase_enabled` and `event.render.tick_phase_disabled` spans.
 
-Set `performance.cpu.workers` to select the shared CPU worker budget. The default is 0 for serial execution. `--cpu-workers COUNT` records the setting in the benchmark fixture. The game log records the effective worker count, and `cpu.jobs.sector_batch` records each read-only sector traversal admitted to the pool. Benchmark both modes with the same process affinity, save and scene.
+In the game, open **Options → Graphics** to set **Shared CPU Workers** from 0 to 16. Apply finishes admitted work before changing the shared pool, then saves `performance.cpu.workers`. The default is 0 for serial execution. This setting applies to the client process, including a game hosted from that client. Set `performance.cpu.workers` in the configuration of a standalone server.
+
+Use **UI Size** on the same screen to select Auto or 1×–5×. Apply updates the interface immediately. The current window size can limit the effective scale so the settings remain reachable.
+
+`--cpu-workers COUNT` records the worker setting in the benchmark fixture. The game log records the effective worker count, and `cpu.jobs.sector_batch` records each read-only sector traversal admitted to the pool. Benchmark both modes with the same process affinity, save and scene.
 
 For independent rendering, `--tile-lookahead` extends the captured tile margin so that an upcoming chunk and its neighbors can be prepared before they enter view. Apply the same setting to both sides of a comparison. `--verify-tile-preparation` compares matching worker results with a serial preparation of the same snapshot. Use that option in a separate correctness run because it repeats CPU work. Compare `verify.tile.terrain_equal` and `verify.tile.liquid_equal` with the commit spans to see when the oracle executed.
 

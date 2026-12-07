@@ -9,6 +9,8 @@
 #include "StarButtonWidget.hpp"
 #include "StarOrderedSet.hpp"
 #include "StarJsonExtra.hpp"
+#include "StarLogging.hpp"
+#include "StarPerformanceScheduler.hpp"
 #include "StarShadersMenu.hpp"
 
 namespace Star {
@@ -23,7 +25,6 @@ GraphicsMenu::GraphicsMenu(PaneManager* manager,UniverseClientPtr client)
   reader.registerCallback("accept",
       [&](Widget*) {
         apply();
-        applyWindowSettings();
       });
   reader.registerCallback("resSlider", [=](Widget*) {
       Vec2U res = m_resList[fetchChild<SliderBarWidget>("resSlider")->val()];
@@ -34,6 +35,10 @@ GraphicsMenu::GraphicsMenu(PaneManager* manager,UniverseClientPtr client)
       auto interfaceScaleSlider = fetchChild<SliderBarWidget>("interfaceScaleSlider");
       m_localChanges.set("interfaceScale", m_interfaceScaleList[interfaceScaleSlider->val()]);
       syncGui();
+    });
+  reader.registerCallback("cpuWorkersSlider", [this](Widget* widget) {
+      m_cpuWorkers = static_cast<SliderBarWidget*>(widget)->val();
+      syncWorkerLabel();
     });
   reader.registerCallback("zoomSlider", [=](Widget*) {
       auto zoomSlider = fetchChild<SliderBarWidget>("zoomSlider");
@@ -128,6 +133,7 @@ GraphicsMenu::GraphicsMenu(PaneManager* manager,UniverseClientPtr client)
   reader.construct(paneLayout, this);
 
   fetchChild<SliderBarWidget>("interfaceScaleSlider")->setRange(0, m_interfaceScaleList.size() - 1, 1);
+  fetchChild<SliderBarWidget>("cpuWorkersSlider")->setRange(0, PerformanceScheduler::MaxConfiguredWorkers, 1);
   fetchChild<SliderBarWidget>("resSlider")->setRange(0, m_resList.size() - 1, 1);
   fetchChild<SliderBarWidget>("zoomSlider")->setRange(0, m_zoomList.size() - 1, 1);
   fetchChild<SliderBarWidget>("cameraSpeedSlider")->setRange(0, m_cameraSpeedList.size() - 1, 1);
@@ -186,6 +192,9 @@ void GraphicsMenu::initConfig() {
   for (auto key : ConfigKeys) {
     m_localChanges.set(key, configuration->get(key));
   }
+
+  auto workers = configuration->getPath("performance.cpu.workers", 0).optUInt().value(0);
+  m_cpuWorkers = workers <= PerformanceScheduler::MaxConfiguredWorkers ? workers : 0;
 }
 
 void GraphicsMenu::syncGui() {
@@ -199,20 +208,23 @@ void GraphicsMenu::syncGui() {
     resIndex = std::min(resIndex, m_resList.size() - 1);
     resSlider->setVal(resIndex, false);
   } else {
-    resSlider->setVal(m_resList.size() - 1);
+    resSlider->setVal(m_resList.size() - 1, false);
   }
   fetchChild<LabelWidget>("resValueLabel")->setText(strf("{}x{}", res[0], res[1]));
 
   auto interfaceScaleSlider = fetchChild<SliderBarWidget>("interfaceScaleSlider");
-  auto interfaceScale = m_localChanges.get("interfaceScale").optFloat().value();
+  auto interfaceScale = m_localChanges.get("interfaceScale").optFloat().value(0);
   auto interfaceScaleIt = std::lower_bound(m_interfaceScaleList.begin(), m_interfaceScaleList.end(), interfaceScale);
   if (interfaceScaleIt != m_interfaceScaleList.end()) {
     size_t scaleIndex = interfaceScaleIt - m_interfaceScaleList.begin();
     interfaceScaleSlider->setVal(std::min(scaleIndex, m_interfaceScaleList.size() - 1), false);
   } else {
-    interfaceScaleSlider->setVal(m_interfaceScaleList.size() - 1);
+    interfaceScaleSlider->setVal(m_interfaceScaleList.size() - 1, false);
   }
-  fetchChild<LabelWidget>("interfaceScaleValueLabel")->setText(interfaceScale != 0 ? toString(interfaceScale) : "AUTO");
+  fetchChild<LabelWidget>("interfaceScaleValueLabel")->setText(interfaceScale > 0 ? strf("{}x", interfaceScale) : "Auto");
+
+  fetchChild<SliderBarWidget>("cpuWorkersSlider")->setVal(m_cpuWorkers, false);
+  syncWorkerLabel();
 
   auto zoomSlider = fetchChild<SliderBarWidget>("zoomSlider");
   auto zoomLevel = m_localChanges.get("zoomLevel").toFloat();
@@ -249,11 +261,38 @@ void GraphicsMenu::syncGui() {
   fetchChild<ButtonWidget>("hdrCheckbox")->setChecked(m_localChanges.get("hdr").optBool().value(true));
 }
 
+void GraphicsMenu::syncWorkerLabel() {
+  fetchChild<LabelWidget>("cpuWorkersValueLabel")->setText(m_cpuWorkers ? toString(m_cpuWorkers) : "0 (off)");
+}
+
 void GraphicsMenu::apply() {
-  auto configuration = Root::singleton().configuration();
+  auto& root = Root::singleton();
+  auto configuration = root.configuration();
+  auto configuredWorkers = configuration->getPath("performance.cpu.workers", 0).optUInt();
+  if (!configuredWorkers || *configuredWorkers != m_cpuWorkers) {
+    auto performance = jsonMerge(configuration->get("performance", {}),
+        JsonObject{{"cpu", JsonObject{{"workers", m_cpuWorkers}}}});
+    try {
+      root.performanceScheduler()->setWorkerCount(m_cpuWorkers);
+    } catch (std::exception const& e) {
+      Logger::warn("Unable to change shared CPU worker count: {}", e.what());
+      fetchChild<LabelWidget>("cpuWorkersValueLabel")->setText("Failed");
+      return;
+    }
+    configuration->set("performance", performance);
+    Logger::info("PerformanceScheduler: {} CPU workers", m_cpuWorkers);
+    syncWorkerLabel();
+  }
+
+  bool windowChanged = m_localChanges.get("fullscreen") != configuration->get("fullscreen")
+      || m_localChanges.get("borderless") != configuration->get("borderless")
+      || (m_localChanges.get("fullscreen").toBool()
+          && m_localChanges.get("fullscreenResolution") != configuration->get("fullscreenResolution"));
   for (auto p : m_localChanges) {
     configuration->set(p.first, p.second);
   }
+  if (windowChanged)
+    applyWindowSettings();
 }
 
 void GraphicsMenu::displayShaders() {

@@ -95,8 +95,13 @@ float GuiContext::interfaceScale() const {
   return m_interfaceScale * DisplayScale;
 }
 
-void GuiContext::setInterfaceScale(float interfaceScale) {
+void GuiContext::setInterfaceScale(float interfaceScale, Vec2U minimumSize) {
   m_interfaceScale = interfaceScale;
+  auto size = windowSize();
+  if (size.x() && size.y()) {
+    float fit = std::min(float(size.x()) / minimumSize.x(), float(size.y()) / minimumSize.y());
+    m_interfaceScale *= std::min(1.0f, fit / this->interfaceScale());
+  }
 }
 
 Maybe<Vec2I> GuiContext::mousePosition(InputEvent const& event, float pixelRatio) const {
@@ -326,14 +331,15 @@ RectF GuiContext::renderText(String const& s, TextPositioning const& position) {
 }
 
 RectF GuiContext::renderInterfaceText(String const& s, TextPositioning const& position) {
+  float scale = interfaceScale();
   auto res = renderText(s, {
-      position.pos * interfaceScale(),
+      position.pos * scale,
       position.hAnchor,
       position.vAnchor,
-      position.wrapWidth.apply(bind(std::multiplies<int>(), _1, interfaceScale())),
+      position.wrapWidth.apply([scale](unsigned width) { return static_cast<unsigned>(width * scale); }),
       position.charLimit
     });
-  return RectF(res).scaled(1.0f / interfaceScale());
+  return RectF(res).scaled(1.0f / scale);
 }
 
 RectF GuiContext::determineTextSize(String const& s, TextPositioning const& positioning) {
@@ -341,13 +347,14 @@ RectF GuiContext::determineTextSize(String const& s, TextPositioning const& posi
 }
 
 RectF GuiContext::determineInterfaceTextSize(String const& s, TextPositioning const& positioning) {
+  float scale = interfaceScale();
   auto res = determineTextSize(s, {
-      positioning.pos * interfaceScale(),
+      positioning.pos * scale,
       positioning.hAnchor,
       positioning.vAnchor,
-      positioning.wrapWidth.apply(bind(std::multiplies<int>(), _1, interfaceScale()))
+      positioning.wrapWidth.apply([scale](unsigned width) { return static_cast<unsigned>(width * scale); })
     });
-  return RectF(res).scaled(1.0f / interfaceScale());
+  return RectF(res).scaled(1.0f / scale);
 }
 
 void GuiContext::setFontSize(unsigned size) {

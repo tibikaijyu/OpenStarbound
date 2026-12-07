@@ -518,12 +518,13 @@ void ClientApplication::render() {
   renderer->setMainHDR(config->get("hdr").optBool().value(true));
   renderer->switchEffectConfig("interface");
 
-  if (auto interfaceScale = config->get("interfaceScale").optFloat().value(); interfaceScale != 0)
-    m_guiContext->setInterfaceScale(interfaceScale);
-  else if (m_guiContext->windowWidth() >= m_crossoverRes[0] && m_guiContext->windowHeight() >= m_crossoverRes[1])
-    m_guiContext->setInterfaceScale(m_maxInterfaceScale);
-  else
-    m_guiContext->setInterfaceScale(m_minInterfaceScale);
+  float interfaceScale = config->get("interfaceScale").optFloat().value(0);
+  if (interfaceScale <= 0) {
+    bool largeWindow = m_guiContext->windowWidth() >= m_crossoverRes[0] && m_guiContext->windowHeight() >= m_crossoverRes[1];
+    interfaceScale = largeWindow ? m_maxInterfaceScale : m_minInterfaceScale;
+  }
+  // Keep the built-in Options and Graphics panes reachable in small windows.
+  m_guiContext->setInterfaceScale(interfaceScale, {240, 240});
 
   if (m_state == MainAppState::Mods || m_state == MainAppState::Splash) {
     m_cinematicOverlay->render();

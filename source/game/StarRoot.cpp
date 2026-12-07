@@ -405,7 +405,7 @@ shared_ptr<PerformanceScheduler> Root::performanceScheduler() {
       "PerformanceScheduler", [this]() {
         auto requested = configuration()->getPath("performance.cpu.workers", 0).optUInt();
         unsigned workers = 0;
-        if (requested && *requested <= 16)
+        if (requested && *requested <= PerformanceScheduler::MaxConfiguredWorkers)
           workers = *requested;
         else
           Logger::warn("Invalid performance.cpu.workers; using 0");

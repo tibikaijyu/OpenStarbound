@@ -47,7 +47,7 @@ public:
   Vec2U windowInterfaceSize() const;
 
   float interfaceScale() const;
-  void setInterfaceScale(float interfaceScale);
+  void setInterfaceScale(float interfaceScale, Vec2U minimumSize);
 
   Maybe<Vec2I> mousePosition(InputEvent const& event, float pixelRatio) const;
   Maybe<Vec2I> mousePosition(InputEvent const& event) const;

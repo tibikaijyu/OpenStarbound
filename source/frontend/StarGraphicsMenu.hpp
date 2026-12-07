@@ -23,6 +23,7 @@ private:
 
   void initConfig();
   void syncGui();
+  void syncWorkerLabel();
 
   void apply();
   void applyWindowSettings();
@@ -33,6 +34,7 @@ private:
   List<float> m_interfaceScaleList;
   List<float> m_zoomList;
   List<float> m_cameraSpeedList;
+  unsigned m_cpuWorkers = 0;
 
   JsonObject m_localChanges;
   

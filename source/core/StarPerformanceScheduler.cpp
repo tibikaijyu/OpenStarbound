@@ -18,7 +18,7 @@ PerformanceScheduler::PerformanceScheduler(unsigned workers)
   : PerformanceScheduler(workers, Limits{}) {}
 
 PerformanceScheduler::PerformanceScheduler(unsigned workers, Limits limits)
-  : m_workers(workers), m_limits(limits), m_pool("Performance CPU", workers) {}
+  : m_workers(workers), m_limits(limits), m_pool(make_unique<WorkerPool>("Performance CPU", workers)) {}
 
 PerformanceScheduler::~PerformanceScheduler() {
   {
@@ -28,11 +28,33 @@ PerformanceScheduler::~PerformanceScheduler() {
       cancelLocked(*entry);
   }
   drain();
-  m_pool.stop();
+  m_pool->stop();
 }
 
 unsigned PerformanceScheduler::workerCount() const {
-  return m_workers;
+  return m_workers.load(std::memory_order_relaxed);
+}
+
+void PerformanceScheduler::setWorkerCount(unsigned workers) {
+  if (ExecutingPerformanceWork)
+    throw std::logic_error("Performance jobs cannot resize their scheduler");
+
+  std::lock_guard resizeLock(m_resizeMutex);
+  if (workers == workerCount())
+    return;
+
+  auto replacement = make_unique<WorkerPool>("Performance CPU");
+  replacement->start(workers);
+  {
+    std::unique_lock lock(m_mutex);
+    // Let admitted parallel work finish without accepting more work on the old pool.
+    m_resizing = true;
+    m_idle.wait(lock, [&] { return m_usage.activeWorkers == 0; });
+    m_pool.swap(replacement);
+    m_workers.store(workers, std::memory_order_relaxed);
+    m_resizing = false;
+    dispatchLocked();
+  }
 }
 
 PerformanceScheduler::Usage PerformanceScheduler::usage() const {
@@ -49,6 +71,8 @@ PerformanceScheduler::Submission PerformanceScheduler::submit(Request request) {
     return Submission::Contended;
   if (!m_accepting)
     return Submission::Closed;
+  if (m_resizing)
+    return Submission::Contended;
   if (m_usage.jobs >= m_limits.jobs || request.reservedBytes > m_limits.bytes - m_usage.reservedBytes)
     return Submission::Full;
 
@@ -136,7 +160,7 @@ void PerformanceScheduler::drain() {
     throw std::logic_error("Performance jobs cannot drain their scheduler");
 
   for (;;) {
-    if (!m_workers)
+    if (!workerCount())
       runSerial(std::numeric_limits<size_t>::max());
 
     std::unique_lock lock(m_mutex);
@@ -147,7 +171,7 @@ void PerformanceScheduler::drain() {
 }
 
 size_t PerformanceScheduler::runSerial(size_t maxJobs) {
-  if (m_workers || ExecutingPerformanceWork)
+  if (workerCount() || ExecutingPerformanceWork)
     return 0;
 
   size_t completed = 0;
@@ -155,7 +179,7 @@ size_t PerformanceScheduler::runSerial(size_t maxJobs) {
     std::shared_ptr<Entry> entry;
     {
       std::lock_guard lock(m_mutex);
-      if (m_usage.activeWorkers || !(entry = nextLocked()))
+      if (m_resizing || workerCount() || m_usage.activeWorkers || !(entry = nextLocked()))
         break;
       entry->state = State::Running;
       ++m_usage.activeWorkers;
@@ -168,21 +192,24 @@ size_t PerformanceScheduler::runSerial(size_t maxJobs) {
 }
 
 bool PerformanceScheduler::tryRunBatch(size_t count, size_t bytesPerLane, std::function<void(size_t)> const& work) {
-  if (!m_workers || count < 2 || !bytesPerLane || !work || ExecutingPerformanceWork)
+  if (!workerCount() || count < 2 || !bytesPerLane || !work || ExecutingPerformanceWork)
     return false;
 
-  size_t lanes = std::min<size_t>(m_workers, count);
+  size_t lanes;
   std::vector<WorkerPoolHandle> handles;
-  handles.reserve(lanes);
   std::exception_ptr error;
   auto traceStart = PerformanceTelemetry::enabled() ? PerformanceTelemetry::now() : 0;
   {
     std::unique_lock lock(m_mutex, std::try_to_lock);
-    if (!lock.owns_lock() || !m_accepting || m_usage.activeWorkers || nextLocked()
-        || lanes > m_limits.jobs - m_usage.jobs
+    if (!lock.owns_lock() || !m_accepting || m_resizing || m_usage.activeWorkers || nextLocked())
+      return false;
+
+    lanes = std::min<size_t>(workerCount(), count);
+    if (!lanes || lanes > m_limits.jobs - m_usage.jobs
         || bytesPerLane > (m_limits.bytes - m_usage.reservedBytes) / lanes)
       return false;
 
+    handles.reserve(lanes);
     m_usage.jobs += lanes;
     m_usage.reservedBytes += lanes * bytesPerLane;
     m_usage.activeWorkers += lanes;
@@ -192,7 +219,7 @@ bool PerformanceScheduler::tryRunBatch(size_t count, size_t bytesPerLane, std::f
 
     try {
       for (size_t lane = 0; lane < lanes; ++lane) {
-        handles.push_back(m_pool.addWork([&, lane] {
+        handles.push_back(m_pool->addWork([&, lane] {
           ExecutingPerformanceWork = true;
           try {
             for (size_t i = lane; i < count; i += lanes)
@@ -254,14 +281,14 @@ std::shared_ptr<PerformanceScheduler::Entry> PerformanceScheduler::nextLocked() 
 }
 
 void PerformanceScheduler::dispatchLocked() {
-  while (m_usage.activeWorkers < m_workers) {
+  while (m_usage.activeWorkers < workerCount()) {
     auto entry = nextLocked();
     if (!entry)
       break;
 
     entry->state = State::Running;
     try {
-      m_pool.addWork([this, entry] { execute(entry); });
+      m_pool->addWork([this, entry] { execute(entry); });
       ++m_usage.activeWorkers;
       m_usage.peakActiveWorkers = std::max(m_usage.peakActiveWorkers, m_usage.activeWorkers);
       ++m_dispatches;

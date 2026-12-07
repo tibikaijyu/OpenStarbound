@@ -3,6 +3,7 @@
 #include "StarWorkerPool.hpp"
 
 #include <any>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <list>
@@ -13,6 +14,8 @@ namespace Star {
 
 class PerformanceScheduler {
 public:
+  static constexpr unsigned MaxConfiguredWorkers = 16;
+
   enum class Kind { Terrain, PathQuery, WorldSave };
   enum class Priority { Background, Streaming, Visible, Critical };
   enum class Submission { Accepted, Full, Contended, Closed, Invalid };
@@ -70,6 +73,7 @@ public:
   ~PerformanceScheduler();
 
   unsigned workerCount() const;
+  void setWorkerCount(unsigned workers);
   Usage usage() const;
   Submission submit(Request request);
 
@@ -110,15 +114,17 @@ private:
   void cancelLocked(Entry& entry);
   void releaseLocked(Entry const& entry);
 
-  unsigned const m_workers;
+  std::atomic<unsigned> m_workers;
   Limits const m_limits;
   mutable std::mutex m_mutex;
+  std::mutex m_resizeMutex;
   std::condition_variable m_idle;
   std::list<std::shared_ptr<Entry>> m_entries;
   Usage m_usage;
   uint64_t m_dispatches = 0;
   bool m_accepting = true;
-  WorkerPool m_pool;
+  bool m_resizing = false;
+  std::unique_ptr<WorkerPool> m_pool;
 };
 
 }
