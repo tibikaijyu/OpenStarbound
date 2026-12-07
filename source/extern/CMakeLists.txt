@@ -97,4 +97,10 @@ IF (STAR_USE_RPMALLOC)
   )
 ENDIF()
 
+# Keep the Lua API error boundary out of Windows ThinLTO. Cross-module
+# optimization here can break stack unwinding in LuaTest.Limits.
+if(STAR_ENABLE_THINLTO AND STAR_SYSTEM_WINDOWS)
+  set_property(SOURCE lua/lapi.c APPEND PROPERTY COMPILE_OPTIONS -fno-lto)
+endif()
+
 ADD_LIBRARY (star_extern OBJECT ${star_extern_SOURCES} ${star_extern_HEADERS})

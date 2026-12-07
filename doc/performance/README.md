@@ -8,6 +8,38 @@ cmake --build --preset windows-release
 ctest --preset windows-release --output-on-failure
 ```
 
+## Clang optimization builds
+
+The default values are `STAR_ENABLE_THINLTO=OFF` and `STAR_PGO_MODE=OFF`. Set
+`STAR_ENABLE_THINLTO=ON` to request ThinLTO after CMake verifies the compiler and linker. Set
+`STAR_PGO_MODE=GENERATE` to build executables that collect IR profiles. Run
+representative client and dedicated-server workloads and shut down normally.
+Set `LLVM_PROFILE_FILE` for each process tree to a role-specific path that
+includes `%m` and `%p` so the raw profiles remain distinct.
+
+Merge each role's raw profiles with the same LLVM installation used to build
+the executables. For example, `llvm-profdata merge -o client.profdata <raw-files>`.
+Configure separate client and dedicated-server build directories with
+`STAR_PGO_MODE=USE` and `STAR_PGO_PROFILE` set to the matching indexed
+profile. Build `starbound` from the client tree and `starbound_server` from
+the dedicated-server tree. To include ThinLTO, set
+`STAR_ENABLE_THINLTO=ON` in both. Windows builds keep the Lua API error
+boundary in `lua/lapi.c` outside ThinLTO to preserve stack unwinding. Use a separate
+`CMAKE_RUNTIME_OUTPUT_DIRECTORY` for each variant.
+
+Keep the source revision, Clang version, optimization flags, fixture inputs and
+profile checksum with the build receipt. Regenerate the profile after changing
+the source, compiler or workload. Compare the optimized executables with the
+ordinary build on fixtures absent from training. Measure the instrumented
+executables separately to validate profile collection.
+
+On the Windows alternate test machine, the combined build reduced the median
+engine render interval P99 from 5.85 to 5.42 ms across five pairs at a 240 FPS
+cap. With fixed VSync on 59.997 Hz output, the median OS display interval P99
+increased from 34.05 to 38.43 ms across five pairs. Both comparisons used the same
+four physical cores. Compatibility-hardware validation remains pending, and
+these compiler options remain opt-in.
+
 ## Prepare a run
 
 Use Python 3.11 or newer. Pass the licensed `packed.pak`, the `opensb.pak` for the matching executable, and a new run directory. Supply one `--mod` per input for M1 or M2. The script stores MOD copies in the run directory and records each input hash. Use `--seed-storage` with an offline copy of a disposable checkpoint. Each run has its own storage and log directories. The boot and runtime configs both disable Workshop auto-discovery.
