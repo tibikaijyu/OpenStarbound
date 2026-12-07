@@ -272,43 +272,38 @@ Assets::Assets(Settings settings, StringList assetSources) {
         newFiles->set(path, bytes);
       });
 
-      callbacks.registerCallback("patch", [this, newFiles](String const& path, String const& patchPath) -> bool {
+      callbacks.registerCallback("patch", [this, newFiles](String const& path, String const& patchPath, Maybe<String> const& sourcePath) -> bool {
+        AssetSourcePtr patchSource;
+        if (sourcePath) {
+          if (auto source = m_assetSourcePaths.rightPtr(*sourcePath)) {
+            try {
+              (*source)->open(patchPath);
+              patchSource = *source;
+            } catch (StarException const&) {
+              return false;
+            }
+          }
+        } else if (newFiles->contains(patchPath)) {
+          patchSource = newFiles;
+        } else if (auto asset = m_files.ptr(patchPath)) {
+          patchSource = asset->source;
+        }
+
+        if (!patchSource)
+          return false;
+        auto patch = make_pair(patchPath, patchSource);
         if (newFiles->contains(path)) {
           if (auto image = newFiles->image(path)) {
-            if (newFiles->contains(patchPath)) {
-              newFiles->set(path, *applyImagePatches(image, path, {make_pair(patchPath, newFiles)}).get());
-              return true;
-            } else {
-              if (auto asset = m_files.ptr(patchPath)) {
-                newFiles->set(path, *applyImagePatches(image, path, {make_pair(patchPath, asset->source)}).get());
-                return true;
-              }
-            }
+            newFiles->set(path, *applyImagePatches(image, path, {patch}).get());
           } else {
-            if (newFiles->contains(patchPath)) {
-              auto file = newFiles->read(path);
-              auto json = applyJsonPatches(inputUtf8Json(file.begin(), file.end(), JsonParseType::Top), path, {make_pair(patchPath, newFiles)}).repr();
-              newFiles->set(path, ByteArray(json.utf8Ptr(), json.utf8Size()));
-              return true;
-            } else {
-              if (auto asset = m_files.ptr(patchPath)) {
-              auto file = newFiles->read(path);
-              auto json = applyJsonPatches(inputUtf8Json(file.begin(), file.end(), JsonParseType::Top), path, {make_pair(patchPath, asset->source)}).repr();
-              newFiles->set(path, ByteArray(json.utf8Ptr(), json.utf8Size()));
-                return true;
-              }
-            }
+            auto file = newFiles->read(path);
+            auto json = applyJsonPatches(inputUtf8Json(file.begin(), file.end(), JsonParseType::Top), path, {patch}).repr();
+            newFiles->set(path, ByteArray(json.utf8Ptr(), json.utf8Size()));
           }
+          return true;
         } else if (auto file = m_files.ptr(path)) {
-          if (newFiles->contains(patchPath)) {
-            file->patchSources.append(make_pair(patchPath, newFiles));
-            return true;
-          } else {
-            if (auto asset = m_files.ptr(patchPath)) {
-              file->patchSources.append(make_pair(patchPath, asset->source));
-              return true;
-            }
-          }
+          file->patchSources.append(std::move(patch));
+          return true;
         }
         return false;
       });

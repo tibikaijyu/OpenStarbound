@@ -321,9 +321,14 @@ void ClientApplication::applicationInit(ApplicationControllerPtr appController) 
     io.Fonts->AddFontFromMemoryTTF(m_immediateFallbackFont.ptr(), m_immediateFallbackFont.size(), 16, &config);
   }
 
-  m_minInterfaceScale = assets->json("/interface.config:minInterfaceScale").toFloat();
-  m_maxInterfaceScale = assets->json("/interface.config:maxInterfaceScale").toFloat();
-  m_crossoverRes = jsonToVec2F(assets->json("/interface.config:interfaceCrossoverRes"));
+  auto interfaceConfig = assets->json("/interface.config");
+  m_minInterfaceScale = interfaceConfig.getFloat("minInterfaceScale");
+  m_maxInterfaceScale = interfaceConfig.getFloat("maxInterfaceScale");
+  m_crossoverRes = jsonToVec2F(interfaceConfig.get("interfaceCrossoverRes"));
+  if (auto minimumSize = interfaceConfig.get("minimumInterfaceSize", {})) {
+    auto size = jsonToVec2U(minimumSize);
+    m_minimumInterfaceSize = Vec2U(std::max(240u, size.x()), std::max(240u, size.y()));
+  }
   
   appController->setApplicationTitle(assets->json("/client.config:windowTitle").toString());
   appController->setMaxFrameSkip(assets->json("/client.config:maxFrameSkip").toUInt());
@@ -559,8 +564,7 @@ void ClientApplication::render() {
     bool largeWindow = m_guiContext->windowWidth() >= m_crossoverRes[0] && m_guiContext->windowHeight() >= m_crossoverRes[1];
     interfaceScale = largeWindow ? m_maxInterfaceScale : m_minInterfaceScale;
   }
-  // Keep the built-in Options and Graphics panes reachable in small windows.
-  m_guiContext->setInterfaceScale(interfaceScale, {240, 240});
+  m_guiContext->setInterfaceScale(interfaceScale, m_minimumInterfaceSize);
 
   if (m_state == MainAppState::Mods || m_state == MainAppState::Splash) {
     m_cinematicOverlay->render();

@@ -104,9 +104,10 @@ Adds a new asset at the specified path with the specified data. If an asset alre
 
 ---
 
-#### `bool` assets.patch(`String` path, `String` patchPath)
+#### `bool` assets.patch(`String` path, `String` patchPath, [`String` sourcePath])
 
 Patches the specified asset with the specified patch file. Returns true if successful.
+Pass a path from `assets.sourcePaths()` to use a patch from that particular source.
 
 ---
 
