@@ -41,6 +41,8 @@ public:
   void addFont(FontPtr const& font, String const& name);
   void clearFonts();
   void setFixedFonts(String const& defaultFontName, String const& fallbackFontName, String const& emojiFontName);
+  void setJapaneseFallback(String const& font);
+  void useJapaneseFallback(bool enabled);
 private:
   Font* getFontForCharacter(String::Char);
 
@@ -50,6 +52,8 @@ private:
   FontPtr m_defaultFont;
   FontPtr m_fallbackFont;
   FontPtr m_emojiFont;
+  FontPtr m_japaneseFallback;
+  bool m_useJapaneseFallback = false;
 
   TextureGroupPtr m_textureGroup;
   HashMap<GlyphDescriptor, GlyphTexture> m_glyphs;

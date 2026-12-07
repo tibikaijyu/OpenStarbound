@@ -9,6 +9,7 @@
 #include "StarImageProcessing.hpp"
 #include "StarMap.hpp"
 #include "StarPerformanceTelemetry.hpp"
+#include "StarTextComposition.hpp"
 
 #include <array>
 #include <bitset>
@@ -28,6 +29,7 @@
 #endif
 
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_opengl3.h"
 
@@ -644,6 +646,8 @@ public:
     SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_URL_STRING, "https://github.com/OpenStarbound/OpenStarbound");
     SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_TYPE_STRING, "game");
 
+    SDL_SetHint(SDL_HINT_IME_IMPLEMENTED_UI, "composition");
+    Logger::info("Application: SDL compile version {}, runtime version {}", SDL_VERSION, SDL_GetVersion());
     Logger::info("Application: Initializing SDL");
     if (!SDL_Init(0))
       throw ApplicationException(strf("Couldn't initialize SDL: {}", SDL_GetError()));
@@ -779,13 +783,15 @@ public:
 
     int width;
     int height;
-    SDL_GetWindowSize(m_sdlWindow, &width, &height);
+    SDL_GetWindowSizeInPixels(m_sdlWindow, &width, &height);
     m_windowSize = Vec2U(width, height);
 
     SDL_GL_SwapWindow(m_sdlWindow);
     setVSyncEnabled(m_windowVSync, m_preferAdaptiveVSync);
 
-    SDL_StopTextInput(m_sdlWindow);
+    m_textWindowFocused = (SDL_GetWindowFlags(m_sdlWindow) & SDL_WINDOW_INPUT_FOCUS) != 0;
+    if (SDL_TextInputActive(m_sdlWindow) && !SDL_StopTextInput(m_sdlWindow))
+      Logger::warn("Application: could not stop initial SDL text input: {}", SDL_GetError());
 
     Logger::info("Application: Opening audio device");
     m_audioOutputData.clear();
@@ -928,9 +934,10 @@ public:
         m_renderer->finishFrame();
 
         if (finishImGuiFrame) {
+          drawImGuiComposition();
           ImGui::Render();
-          updateSDLTextInput();
         }
+        updateSDLTextInput();
         if (auto drawData = ImGui::GetDrawData()) {
           if (trace)
             frame.imguiDrawLists = drawData->CmdListsCount;
@@ -984,7 +991,7 @@ public:
       std::optional<FixedFrameClock> clock;
       if (m_renderFpsLimit)
         clock.emplace(SDL_GetTicksNS(), m_updateTicker.targetTickRate(), m_renderFpsLimit);
-      List<InputEvent> pendingInput;
+      List<QueuedInput> pendingInput;
       Uint64 resumedAt = 0;
 #ifdef STAR_SYSTEM_WINDOWS
       PowerNotifications powerNotifications(clock.has_value());
@@ -1008,6 +1015,10 @@ public:
             pendingInput.clear();
             m_gameKeys.clear();
             m_gameMouseButtons.reset();
+            m_imguiKeys.clear();
+            cancelSDLComposition(/* discardQueuedText = */ false);
+            m_textSessionStart = resumedAt;
+            m_application->processInput(TextEditingEvent{});
             auto& io = ImGui::GetIO();
             io.ClearEventsQueue();
             io.ClearInputKeys();
@@ -1032,7 +1043,7 @@ public:
           pendingInput.appendAll(std::move(events));
         else
           for (auto const& event : events)
-            m_application->processInput(event);
+            dispatchInput(event);
 
         if (clock) {
           auto flags = SDL_GetWindowFlags(m_sdlWindow);
@@ -1064,7 +1075,7 @@ public:
           bool submissionReadyBeforeLastTick = false;
           for (unsigned i = 0; i <= m_maxFrameSkip && clock->tickDue(now); ++i) {
             for (auto const& event : pendingInput)
-              m_application->processInput(event);
+              dispatchInput(event);
             pendingInput.clear();
             updatePlatformServices();
 
@@ -1072,6 +1083,7 @@ public:
             ImGui_ImplSDL3_NewFrame();
             ImGui::NewFrame();
             update();
+            drawImGuiComposition();
             ImGui::Render();
             updateSDLTextInput();
 
@@ -1362,7 +1374,8 @@ private:
     }
 
     void setCursorPosition(Vec2I cursorPosition) override {
-      SDL_WarpMouseInWindow(parent->m_sdlWindow, cursorPosition[0], cursorPosition[1]);
+      auto point = Vec2F(cursorPosition).piecewiseMultiply(parent->windowCoordinatesPerPixel());
+      SDL_WarpMouseInWindow(parent->m_sdlWindow, point.x(), point.y());
     }
 
     void setCursorHardware(bool hardware) override {
@@ -1375,6 +1388,15 @@ private:
 
     void setAcceptingTextInput(bool acceptingTextInput) override {
       parent->m_acceptingTextInput = acceptingTextInput;
+    }
+
+    void setTextInputTarget(uint64_t target) override {
+      parent->m_gameTextTarget = target;
+    }
+
+    void cancelTextComposition() override {
+      if (parent->m_textInputOwner == TextInputOwner::Game)
+        parent->cancelSDLComposition();
     }
 
     void setTextArea(Maybe<pair<RectI, int>> area) override {
@@ -1445,40 +1467,97 @@ private:
 
   enum class TextInputOwner { None, Game, ImGui };
 
+  using PhysicalKey = std::pair<SDL_Scancode, SDL_Keycode>;
+
+  struct QueuedInput {
+    InputEvent event;
+    uint64_t textSession = 0;
+  };
+
+  void dispatchInput(QueuedInput const& input) {
+    if (input.textSession && (input.textSession != m_textSession || m_gameTextTarget != m_appliedGameTextTarget
+        || !m_acceptingTextInput))
+      return;
+    m_application->processInput(input.event);
+  }
+
+  void cancelSDLComposition(bool discardQueuedText = true) {
+    if (SDL_TextInputActive(m_sdlWindow) && !SDL_ClearComposition(m_sdlWindow))
+      Logger::warn("Application: could not clear SDL composition: {}", SDL_GetError());
+    m_compositionGuard.reset();
+    m_imguiComposition.clear();
+    m_imguiCompositionCaret.reset();
+    ++m_textSession;
+    m_textSessionStart = SDL_GetTicksNS();
+    // There is one SDL window. Discard text already queued for the previous field.
+    if (discardQueuedText)
+      SDL_FlushEvents(SDL_EVENT_TEXT_EDITING, SDL_EVENT_TEXT_INPUT);
+  }
+
+  Maybe<pair<RectI, int>> gameTextInputArea() const {
+    if (!m_textInputArea)
+      return {};
+    auto const& [rect, cursor] = *m_textInputArea;
+    auto ratio = windowCoordinatesPerPixel();
+    auto sx = ratio.x();
+    auto sy = ratio.y();
+    return make_pair(RectI::withSize(
+        {int(round(rect.xMin() * sx)), int(round((int(m_windowSize.y()) - rect.yMax()) * sy))},
+        {max(1, int(round(rect.width() * sx))), max(1, int(round(rect.height() * sy)))}),
+        int(round(cursor * sx)));
+  }
+
+  Vec2F windowCoordinatesPerPixel() const {
+    int width, height, pixelWidth, pixelHeight;
+    if (SDL_GetWindowSize(m_sdlWindow, &width, &height) && width > 0 && height > 0
+        && SDL_GetWindowSizeInPixels(m_sdlWindow, &pixelWidth, &pixelHeight) && pixelWidth > 0 && pixelHeight > 0)
+      return {float(width) / pixelWidth, float(height) / pixelHeight};
+    return {1, 1};
+  }
+
   void updateSDLTextInput() {
     auto owner = TextInputOwner::None;
-    if (m_imguiImeData.WantVisible || m_imguiImeData.WantTextInput)
-      owner = TextInputOwner::ImGui;
-    else if (m_acceptingTextInput)
-      owner = TextInputOwner::Game;
+    if (m_textWindowFocused) {
+      if (m_imguiImeData.WantVisible || m_imguiImeData.WantTextInput)
+        owner = TextInputOwner::ImGui;
+      else if (m_acceptingTextInput)
+        owner = TextInputOwner::Game;
+    }
+    auto imguiTarget = owner == TextInputOwner::ImGui ? ImGui::GetActiveID() : 0;
+    bool const changed = owner != m_textInputOwner || imguiTarget != m_imguiTextTarget
+        || (owner == TextInputOwner::Game && m_gameTextTarget != m_appliedGameTextTarget);
+    if (changed) {
+      if (m_textInputOwner == TextInputOwner::Game)
+        m_application->processInput(TextEditingEvent{});
+      cancelSDLComposition();
+      m_textInputOwner = TextInputOwner::None;
+      m_imguiTextTarget = imguiTarget;
+      m_appliedGameTextTarget = m_gameTextTarget;
+      m_appliedTextInputArea.reset();
+    }
 
     bool const active = SDL_TextInputActive(m_sdlWindow);
     if (owner == TextInputOwner::None) {
-      if (active)
-        SDL_StopTextInput(m_sdlWindow);
-      m_textInputOwner = owner;
+      if (active && !SDL_StopTextInput(m_sdlWindow))
+        Logger::warn("Application: could not stop SDL text input: {}", SDL_GetError());
       return;
     }
 
-    bool const ownerChanged = owner != m_textInputOwner;
-    if (!active) {
-      if (!SDL_StartTextInput(m_sdlWindow))
-        return;
-    } else if (ownerChanged && m_textInputOwner != TextInputOwner::None) {
-      SDL_ClearComposition(m_sdlWindow);
+    if (!active && !SDL_StartTextInput(m_sdlWindow)) {
+      Logger::warn("Application: could not start SDL text input: {}", SDL_GetError());
+      return;
     }
     m_textInputOwner = owner;
 
     Maybe<pair<RectI, int>> area;
     if (owner == TextInputOwner::ImGui && m_imguiImeData.WantVisible) {
-      auto const& pos = m_imguiImeData.InputPos;
+      auto const& pos = m_imguiCompositionCaret ? *m_imguiCompositionCaret : m_imguiImeData.InputPos;
       area = make_pair(RectI::withSize({int(pos.x), int(pos.y)}, {1, max(1, int(m_imguiImeData.InputLineHeight))}), 0);
-    } else if (owner == TextInputOwner::Game && m_textInputArea) {
-      auto const& [rect, cursor] = *m_textInputArea;
-      area = make_pair(RectI::withSize({rect.xMin(), int(m_windowSize.y()) - rect.yMax()}, rect.size()), cursor);
+    } else if (owner == TextInputOwner::Game) {
+      area = gameTextInputArea();
     }
 
-    if (!active || ownerChanged || area != m_appliedTextInputArea) {
+    if (!active || changed || area != m_appliedTextInputArea) {
       bool applied;
       if (area) {
         auto const& [rect, cursor] = *area;
@@ -1490,6 +1569,42 @@ private:
       if (applied)
         m_appliedTextInputArea = std::move(area);
     }
+  }
+
+  void drawImGuiComposition() {
+    m_imguiCompositionCaret.reset();
+    if (m_textInputOwner != TextInputOwner::ImGui || m_imguiComposition.text.empty())
+      return;
+    auto& g = *ImGui::GetCurrentContext();
+    auto const& ime = g.PlatformImeData;
+    auto state = ImGui::GetInputTextState(g.ActiveId);
+    if (!ime.WantVisible || g.ActiveId != m_imguiTextTarget || !state || (state->Flags & ImGuiInputTextFlags_Password))
+      return;
+
+    float height = ime.InputLineHeight;
+    auto viewport = ImGui::GetMainViewport();
+    auto draw = ImGui::GetForegroundDrawList(viewport);
+    auto font = ImGui::GetIO().FontDefault ? ImGui::GetIO().FontDefault : ImGui::GetIO().Fonts->Fonts[0];
+    auto widthOf = [&](StringView part) {
+      auto data = part.utf8();
+      return font->CalcTextSizeA(height, FLT_MAX, 0, data.data(), data.data() + data.size()).x;
+    };
+    auto const& text = m_imguiComposition.text;
+    float width = widthOf(text);
+    auto position = ime.InputPos;
+    position.x = max(viewport->Pos.x, min(position.x, viewport->Pos.x + viewport->Size.x - width));
+    auto bottom = position.y + height;
+    draw->AddRectFilled(position, {position.x + width, bottom}, IM_COL32(27, 29, 34, 255));
+    if (m_imguiComposition.selectionStart != m_imguiComposition.selectionEnd) {
+      float start = widthOf(StringView(text).substr(0, m_imguiComposition.selectionStart));
+      float end = widthOf(StringView(text).substr(0, m_imguiComposition.selectionEnd));
+      draw->AddRectFilled({position.x + start, position.y}, {position.x + end, bottom}, IM_COL32(57, 91, 139, 255));
+    }
+    draw->AddText(font, height, position, IM_COL32_WHITE, text.utf8Ptr());
+    draw->AddLine({position.x, bottom}, {position.x + width, bottom}, IM_COL32_WHITE);
+    float caret = position.x + widthOf(StringView(text).substr(0, m_imguiComposition.caret));
+    draw->AddLine({caret, position.y}, {caret, bottom}, IM_COL32_WHITE);
+    m_imguiCompositionCaret = ImVec2(caret, position.y);
   }
 
   void notifyWindowModeChanged() {
@@ -1505,26 +1620,84 @@ private:
         || type == SDL_EVENT_WINDOW_FOCUS_GAINED || type == SDL_EVENT_WINDOW_FOCUS_LOST;
   }
 
-  List<InputEvent> processEvents(Uint64 resumedAt) {
-    List<InputEvent> inputEvents;
+  List<QueuedInput> processEvents(Uint64 resumedAt) {
+    List<QueuedInput> inputEvents;
+    auto windowId = SDL_GetWindowID(m_sdlWindow);
 
     ImGuiIO& io = ImGui::GetIO();
+    Maybe<Vec2F> pixelScale;
+    auto mousePosition = [&](float x, float y) {
+      if (!pixelScale) {
+        auto ratio = windowCoordinatesPerPixel();
+        pixelScale = Vec2F(1 / ratio.x(), 1 / ratio.y());
+      }
+      return Vec2F(x * pixelScale->x(), m_windowSize.y() - y * pixelScale->y());
+    };
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
       // SDL event timestamps and the power callback both use SDL_GetTicksNS().
       if (event.common.timestamp < resumedAt && isResumeSensitiveEvent(event.type))
         continue;
-      SDL_ConvertEventToRenderCoordinates(SDL_GetRenderer(m_sdlWindow), &event);
       bool const imguiOwnsText = m_textInputOwner == TextInputOwner::ImGui;
-      if (event.type != SDL_EVENT_TEXT_INPUT || imguiOwnsText)
-        ImGui_ImplSDL3_ProcessEvent(&event);
       Maybe<InputEvent> starEvent;
+      if (event.type == SDL_EVENT_TEXT_EDITING || event.type == SDL_EVENT_TEXT_INPUT) {
+        auto textWindowId = event.type == SDL_EVENT_TEXT_EDITING ? event.edit.windowID : event.text.windowID;
+        if (textWindowId != windowId || !m_textWindowFocused || m_textInputOwner == TextInputOwner::None
+            || event.common.timestamp < m_textSessionStart)
+          continue;
+        if (event.type == SDL_EVENT_TEXT_EDITING) {
+          String text = event.edit.text ? String(event.edit.text) : String();
+          if (!validTextEntry(text, false))
+            continue;
+          m_compositionGuard.editing(!text.empty(), event.edit.timestamp);
+          TextEditingEvent editing{std::move(text), event.edit.start, event.edit.length, event.edit.windowID, event.edit.timestamp};
+          if (imguiOwnsText)
+            m_imguiComposition.set(editing);
+          else
+            inputEvents.append({std::move(editing), m_textSession});
+        } else {
+          auto compositionCommit = m_compositionGuard.committed(event.text.timestamp);
+          if (event.text.text && validTextEntry(event.text.text, false)) {
+            if (imguiOwnsText)
+              ImGui_ImplSDL3_ProcessEvent(&event);
+            else
+              inputEvents.append({TextInputEvent{String(event.text.text), compositionCommit}, m_textSession});
+          } else if (!imguiOwnsText) {
+            inputEvents.append({TextEditingEvent{}, m_textSession});
+          }
+          m_imguiComposition.clear();
+        }
+        continue;
+      }
+
+      if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST && event.window.windowID == windowId) {
+        m_textWindowFocused = false;
+        // The already queued game text still belongs to the old field. This
+        // ordered event clears its inline state after those edits are delivered.
+        inputEvents.append({TextEditingEvent{}});
+        for (auto& entry : m_gameKeys)
+          inputEvents.append({KeyUpEvent{entry.second}});
+        m_gameKeys.clear();
+        m_imguiKeys.clear();
+        m_compositionGuard.reset();
+        m_imguiComposition.clear();
+      } else if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED && event.window.windowID == windowId) {
+        m_textWindowFocused = true;
+        m_textSessionStart = event.window.timestamp;
+      }
+
+      if (event.type != SDL_EVENT_KEY_DOWN && event.type != SDL_EVENT_KEY_UP)
+        ImGui_ImplSDL3_ProcessEvent(&event);
       if (event.type == SDL_EVENT_WINDOW_MAXIMIZED || event.type == SDL_EVENT_WINDOW_RESTORED) {
         notifyWindowModeChanged();
       } else if (event.type == SDL_EVENT_WINDOW_RESIZED || event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
-        m_windowSize = Vec2U(event.window.data1, event.window.data2);
-        m_renderer->setScreenSize(m_windowSize);
-        m_application->windowChanged(m_windowMode, m_windowSize);
+        int width, height;
+        if (SDL_GetWindowSizeInPixels(m_sdlWindow, &width, &height)) {
+          m_windowSize = Vec2U(width, height);
+          m_renderer->setScreenSize(m_windowSize);
+          m_application->windowChanged(m_windowMode, m_windowSize);
+        }
+        pixelScale.reset();
       }
 #ifndef STAR_SYSTEM_MACOS
       else if (event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
@@ -1533,36 +1706,41 @@ private:
 #endif
       else if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) {
         // Keep the game's key mapping from the press even if capture or the keyboard layout changes.
-        auto keyIdentity = std::pair<SDL_Scancode, SDL_Keycode>{event.key.scancode,
+        PhysicalKey keyIdentity{event.key.scancode,
           event.key.scancode == SDL_SCANCODE_UNKNOWN ? event.key.key : SDLK_UNKNOWN};
         if (event.type == SDL_EVENT_KEY_UP) {
+          if (m_imguiKeys.remove(keyIdentity))
+            ImGui_ImplSDL3_ProcessEvent(&event);
           if (auto key = m_gameKeys.maybeTake(keyIdentity))
             starEvent.set(KeyUpEvent{*key});
-        } else if (!event.key.repeat && !io.WantCaptureKeyboard && !imguiOwnsText) {
-          auto key = keyFromSdlKeyCode(event.key.key);
-          if (!key)
-            key = keyFromSdlScancode(event.key.scancode);
-          if (key && m_gameKeys.emplace(keyIdentity, *key).second)
-            starEvent.set(KeyDownEvent{*key, keyModsFromSdlKeyMods(event.key.mod)});
+        } else if (!event.key.repeat && m_textWindowFocused && !m_compositionGuard.consumes(event.key.timestamp)) {
+          m_compositionGuard.independentKey();
+          m_imguiKeys.add(keyIdentity);
+          ImGui_ImplSDL3_ProcessEvent(&event);
+          if (!io.WantCaptureKeyboard && !imguiOwnsText) {
+            auto key = keyFromSdlKeyCode(event.key.key);
+            if (!key)
+              key = keyFromSdlScancode(event.key.scancode);
+            if (key && m_gameKeys.emplace(keyIdentity, *key).second)
+              starEvent.set(KeyDownEvent{*key, keyModsFromSdlKeyMods(event.key.mod)});
+          }
         }
-      } else if (event.type == SDL_EVENT_TEXT_INPUT && m_textInputOwner == TextInputOwner::Game) {
-        starEvent.set(TextInputEvent{String(event.text.text)});
       } else if (event.type == SDL_EVENT_MOUSE_MOTION) {
+        auto position = mousePosition(event.motion.x, event.motion.y);
         starEvent.set(MouseMoveEvent{
-          {event.motion.xrel, -event.motion.yrel},
-          {event.motion.x, (int)m_windowSize[1] - event.motion.y}});
+          {event.motion.xrel * pixelScale->x(), -event.motion.yrel * pixelScale->y()}, position});
       } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && !io.WantCaptureMouse) {
         m_gameMouseButtons.set(event.button.button);
         starEvent.set(MouseButtonDownEvent{mouseButtonFromSdlMouseButton(event.button.button),
-          {event.button.x, (int)m_windowSize[1] - event.button.y}});
+          mousePosition(event.button.x, event.button.y)});
       } else if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && m_gameMouseButtons.test(event.button.button)) {
         // Keep the release paired with the game press even if ImGui now captures the mouse.
         m_gameMouseButtons.reset(event.button.button);
         starEvent.set(MouseButtonUpEvent{mouseButtonFromSdlMouseButton(event.button.button),
-          {event.button.x, (int)m_windowSize[1] - event.button.y}});
+          mousePosition(event.button.x, event.button.y)});
       } else if (event.type == SDL_EVENT_MOUSE_WHEEL && !io.WantCaptureMouse) {
         starEvent.set(MouseWheelEvent{event.wheel.y < 0 ? MouseWheel::Down : MouseWheel::Up,
-          {event.wheel.mouse_x, (int)m_windowSize[1] - event.wheel.mouse_y}});
+          mousePosition(event.wheel.mouse_x, event.wheel.mouse_y)});
       } else if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
         starEvent.set(ControllerAxisEvent{
           (ControllerId)event.gaxis.which,
@@ -1590,7 +1768,7 @@ private:
       }
 
       if (starEvent)
-        inputEvents.append(starEvent.take());
+        inputEvents.append({starEvent.take()});
     }
 
     return inputEvents;
@@ -1758,6 +1936,15 @@ private:
   Maybe<pair<RectI, int>> m_textInputArea;
   Maybe<pair<RectI, int>> m_appliedTextInputArea;
   ImGuiPlatformImeData m_imguiImeData;
+  TextComposition m_imguiComposition;
+  Maybe<ImVec2> m_imguiCompositionCaret;
+  CompositionKeyGuard m_compositionGuard;
+  ImGuiID m_imguiTextTarget = 0;
+  uint64_t m_gameTextTarget = 0;
+  uint64_t m_appliedGameTextTarget = 0;
+  uint64_t m_textSession = 1;
+  uint64_t m_textSessionStart = 0;
+  bool m_textWindowFocused = false;
   TextInputOwner m_textInputOwner = TextInputOwner::None;
 
   typedef std::unique_ptr<SDL_Gamepad, decltype(&SDL_CloseGamepad)> SDLGameControllerUPtr;
@@ -1780,7 +1967,8 @@ private:
 
   Vec2U m_windowSize = {800, 600};
   WindowMode m_windowMode = WindowMode::Normal;
-  Map<std::pair<SDL_Scancode, SDL_Keycode>, Key> m_gameKeys;
+  Map<PhysicalKey, Key> m_gameKeys;
+  Set<PhysicalKey> m_imguiKeys;
   std::bitset<256> m_gameMouseButtons; // Indexed by SDL's Uint8 button IDs.
 
   String m_windowTitle = "Starbound";

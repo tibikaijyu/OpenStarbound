@@ -62,9 +62,9 @@ public:
         m_events += 'j';
     } else if (auto text = event.ptr<TextInputEvent>(); text && text->text == TestText)
       m_events += 't';
-    else if (auto mouse = event.ptr<MouseButtonDownEvent>(); mouse && mouse->mousePosition.x() == TestMouseX)
+    else if (auto mouse = event.ptr<MouseButtonDownEvent>(); mouse && std::abs(mouse->mousePosition.x() - m_testMousePixelX) < 0.01f)
       m_events += mouse->mouseButton == MouseButton::Left ? 'l' : '+';
-    else if (auto mouse = event.ptr<MouseButtonUpEvent>(); mouse && mouse->mousePosition.x() == TestMouseX)
+    else if (auto mouse = event.ptr<MouseButtonUpEvent>(); mouse && std::abs(mouse->mousePosition.x() - m_testMousePixelX) < 0.01f)
       m_events += mouse->mouseButton == MouseButton::Left ? 'r' : '-';
   }
 
@@ -158,6 +158,11 @@ private:
   }
 
   void pushMouse(SDL_EventType type, Uint8 button) {
+    int width, height, pixelWidth, pixelHeight;
+    auto window = SDL_GetWindowFromID(m_windowId);
+    if (SDL_GetWindowSize(window, &width, &height) && width > 0
+        && SDL_GetWindowSizeInPixels(window, &pixelWidth, &pixelHeight))
+      m_testMousePixelX = TestMouseX * pixelWidth / width;
     SDL_Event event{};
     event.type = type;
     event.button.windowID = m_windowId;
@@ -173,6 +178,7 @@ private:
   bool const m_alignTickPhase;
   TestVSync const m_vsync;
   SDL_WindowID m_windowId = 0;
+  float m_testMousePixelX = TestMouseX;
   Uint64 m_start = 0;
   unsigned m_updates = 0;
   unsigned m_startTick = 0;

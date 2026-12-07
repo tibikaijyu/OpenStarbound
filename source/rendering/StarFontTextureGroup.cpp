@@ -47,6 +47,15 @@ void FontTextureGroup::setFixedFonts(String const& defaultFontName, String const
     m_emojiFont = *emojiFont;
 }
 
+void FontTextureGroup::setJapaneseFallback(String const& font) {
+  auto found = m_fonts.ptr(font);
+  m_japaneseFallback = found ? *found : FontPtr{};
+}
+
+void FontTextureGroup::useJapaneseFallback(bool enabled) {
+  m_useJapaneseFallback = enabled;
+}
+
 const FontTextureGroup::GlyphTexture& FontTextureGroup::glyphTexture(String::Char c, unsigned size, Directives const* processingDirectives)
 {
   Font* font = getFontForCharacter(c);
@@ -125,7 +134,11 @@ Font* FontTextureGroup::getFontForCharacter(String::Char c) {
       m_emojiFont->exists(c)
     )
     return m_emojiFont.get();
-  else if (m_activeFont->exists(c) || !m_fallbackFont)
+  else if (m_activeFont->exists(c))
+    return m_activeFont.get();
+  else if (m_useJapaneseFallback && m_japaneseFallback && m_japaneseFallback->exists(c))
+    return m_japaneseFallback.get();
+  else if (!m_fallbackFont)
     return m_activeFont.get();
   else
     return m_fallbackFont.get();

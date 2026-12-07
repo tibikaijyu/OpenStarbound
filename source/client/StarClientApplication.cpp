@@ -316,6 +316,9 @@ void ClientApplication::applicationInit(ApplicationControllerPtr appController) 
     config.FontLoaderFlags = ImGuiFreeTypeLoaderFlags_ForceAutoHint;
     io.Fonts->AddFontFromMemoryTTF(m_immediateFont.ptr(), m_immediateFont.size(),
       16, &config, io.Fonts->GetGlyphRangesDefault());
+    m_immediateFallbackFont = *assets->bytes("/font/unifont.woff2");
+    config.MergeMode = true;
+    io.Fonts->AddFontFromMemoryTTF(m_immediateFallbackFont.ptr(), m_immediateFallbackFont.size(), 16, &config);
   }
 
   m_minInterfaceScale = assets->json("/interface.config:minInterfaceScale").toFloat();
@@ -392,6 +395,12 @@ void ClientApplication::windowChanged(WindowMode windowMode, Vec2U screenSize) {
 }
 
 void ClientApplication::processInput(InputEvent const& event) {
+  if (event.is<TextEditingEvent>() || event.is<TextInputEvent>()) {
+    if (auto widget = m_textInputWidget.lock())
+      widget->sendEvent(event);
+    return;
+  }
+
   if (auto keyDown = event.ptr<KeyDownEvent>()) {
     m_heldKeyEvents.append(*keyDown);
     m_edgeKeyEvents.append(*keyDown);
@@ -433,6 +442,32 @@ void ClientApplication::processInput(InputEvent const& event) {
   }
 
   m_input->handleInput(event, processed);
+  syncTextInput(false);
+}
+
+void ClientApplication::syncTextInput(bool updateArea) {
+  WidgetPtr widget;
+  if (m_errorScreen && m_errorScreen->accepted()) {
+    if (m_state == MainAppState::Title && m_titleScreen)
+      widget = m_titleScreen->paneManager()->keyboardCapturedWidget();
+    else if ((m_state == MainAppState::SinglePlayer || m_state == MainAppState::MultiPlayer) && m_mainInterface)
+      widget = m_mainInterface->paneManager()->keyboardCapturedWidget();
+  }
+  if (widget && widget->keyboardCaptureMode() != KeyboardCaptureMode::TextInput)
+    widget.reset();
+
+  auto& app = appController();
+  if (widget != m_textInputWidget.lock()) {
+    if (auto previous = m_textInputWidget.lock())
+      previous->sendEvent(TextEditingEvent{});
+    m_textInputWidget = widget;
+    app->setTextInputTarget(++m_textInputTarget);
+    updateArea = true;
+  }
+  m_input->setTextInputActive(bool(widget));
+  app->setAcceptingTextInput(bool(widget));
+  if (updateArea)
+    app->setTextArea(widget ? widget->keyboardCaptureArea() : Maybe<pair<RectI, int>>{});
 }
 
 void ClientApplication::update() {
@@ -505,6 +540,7 @@ void ClientApplication::update() {
   m_guiContext->cleanup();
   m_edgeKeyEvents.clear();
   m_input->update();
+  syncTextInput(true);
   ++m_framesSkipped;
 }
 
@@ -581,6 +617,8 @@ void ClientApplication::render() {
 
   if (!m_errorScreen->accepted())
     m_errorScreen->render();
+  if (auto widget = m_textInputWidget.lock())
+    appController()->setTextArea(widget->keyboardCaptureArea());
 }
 
 void ClientApplication::systemResumed() {
@@ -1105,14 +1143,6 @@ void ClientApplication::updateTitle(float dt) {
   m_mainMixer->setSpeed(GlobalTimescale);
 
   auto& app = appController();
-  bool inputActive = m_titleScreen->textInputActive();
-  m_input->setTextInputActive(inputActive);
-  if (inputActive)
-    app->setTextArea(m_titleScreen->paneManager()->keyboardCapturedWidget()->keyboardCaptureArea());
-  else
-    app->setTextArea();
-  app->setAcceptingTextInput(inputActive);
-
   auto p2pNetworkingService = app->p2pNetworkingService();
   if (p2pNetworkingService) {
     auto getStateString = [](TitleState state) -> const char* {
@@ -1432,14 +1462,6 @@ void ClientApplication::updateRunning(float dt) {
     m_mainInterface->update(dt);
     m_mainMixer->update(dt, m_cinematicOverlay->muteSfx(), m_cinematicOverlay->muteMusic());
     m_mainMixer->setSpeed(GlobalTimescale);
-
-    bool inputActive = m_mainInterface->textInputActive();
-    m_input->setTextInputActive(inputActive);
-    if (inputActive)
-      app->setTextArea(m_mainInterface->paneManager()->keyboardCapturedWidget()->keyboardCaptureArea());
-    else
-      app->setTextArea();
-    app->setAcceptingTextInput(inputActive);
 
     for (auto const& interactAction : m_player->pullInteractActions())
       m_mainInterface->handleInteractAction(interactAction);

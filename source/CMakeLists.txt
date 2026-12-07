@@ -504,6 +504,7 @@ find_package(Freetype REQUIRED)
 find_package(cpr CONFIG REQUIRED)
 find_package(OggVorbis REQUIRED)
 find_package(zstd CONFIG REQUIRED)
+find_package(utf8proc CONFIG REQUIRED)
 if (NOT STAR_SYSTEM_HAIKU)
 	find_package(Opus CONFIG REQUIRED)
 	find_package(re2 CONFIG REQUIRED)
@@ -515,6 +516,7 @@ include_directories(SYSTEM
 
 set(STAR_EXT_LIBS ${STAR_EXT_LIBS}
     zlib-ng::zlib
+    utf8proc::utf8proc
     PNG::PNG
     cpr::cpr
     $<IF:$<TARGET_EXISTS:Freetype::Freetype>,Freetype::Freetype,freetype>

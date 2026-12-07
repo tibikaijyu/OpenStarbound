@@ -1,0 +1,7 @@
+[
+  {
+    "op": "replace",
+    "path": "/paneLayout/name/regex",
+    "value": "(?:[A-Za-z0-9 'Ａ-Ｚａ-ｚ０-９々〆ー・ｦ-ﾟ\\x{3099}\\x{309A}\\x{FE00}-\\x{FE0F}\\x{E0100}-\\x{E01EF}-]|\\p{Hiragana}|\\p{Katakana}|\\p{Han}){0,16}"
+  }
+]

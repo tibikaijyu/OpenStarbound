@@ -2,7 +2,8 @@
   "font" : {
     "defaultFont" : "hobo",
     "fallbackFont" : "unifont",
-    "emojiFont" : "twemoji"
+    "emojiFont" : "twemoji",
+    "japaneseFallbackFont" : ""
   },
   "nametag" : {
     "showMasterNames" : true,

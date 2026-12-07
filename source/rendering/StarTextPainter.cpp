@@ -87,6 +87,74 @@ RectF TextPainter::determineGlyphSize(String::Char c, TextPositioning const& pos
   return doRenderGlyph(c, position, false);
 }
 
+TextPainter::EntryLineMetrics TextPainter::textEntryLine(StringView body, size_t insertionByte,
+    StringView preedit, size_t caret, size_t selectionStart, size_t selectionEnd, Maybe<Vec2F> drawOrigin) {
+  if (m_reloadTracker->pullTriggered())
+    reloadFonts();
+
+  auto backup = m_renderSettings;
+  auto saved = m_savedRenderSettings;
+  m_savedRenderSettings = backup;
+  m_fontTextureGroup.switchFont(backup.font);
+  EntryLineMetrics metrics;
+  auto glyph = [&](String::Char c) {
+    if (drawOrigin)
+      metrics.width += doRenderGlyph(c, {*drawOrigin + Vec2F(metrics.width, 0)}, true).width();
+    else
+      metrics.width += glyphWidth(c);
+  };
+  bool inserted = false;
+  auto insert = [&] {
+    metrics.insertionX = metrics.width;
+    size_t index = 0;
+    auto mark = [&] {
+      if (index == caret)
+        metrics.caretX = metrics.width;
+      if (index == selectionStart)
+        metrics.selectionStartX = metrics.width;
+      if (index == selectionEnd)
+        metrics.selectionEndX = metrics.width;
+    };
+    // Only the committed body goes through the Starbound format parser.
+    for (auto c : preedit) {
+      mark();
+      glyph(c);
+      ++index;
+    }
+    mark();
+    metrics.compositionEndX = metrics.width;
+    inserted = true;
+  };
+  Text::processText(body, [&](StringView run) {
+    size_t start = run.utf8().data() - body.utf8().data();
+    if (!inserted && insertionByte <= start + run.utf8Size()) {
+      size_t prefix = insertionByte > start ? insertionByte - start : 0;
+      for (auto c : StringView(run.utf8().substr(0, prefix)))
+        glyph(c);
+      insert();
+      run = StringView(run.utf8().substr(prefix));
+    }
+    for (auto c : run)
+      glyph(c);
+    return true;
+  }, [&](StringView command) {
+    size_t end = command.utf8().data() - body.utf8().data() + command.utf8Size();
+    if (!inserted && insertionByte < end)
+      insert();
+    applyCommands(StringView(command.utf8().substr(1, command.utf8Size() - 2)));
+    return true;
+  }, true);
+  if (!inserted)
+    insert();
+
+  if (drawOrigin)
+    renderPrimitives();
+  m_savedRenderSettings = std::move(saved);
+  m_renderSettings = std::move(backup);
+  m_fontTextureGroup.switchFont(m_renderSettings.font);
+  return metrics;
+}
+
 int TextPainter::glyphWidth(String::Char c) {
   return m_fontTextureGroup.glyphWidth(c, m_renderSettings.fontSize);
 }
@@ -302,12 +370,14 @@ TextStyle& TextPainter::setTextStyle(TextStyle const& textStyle) {
   modifyDirectives(style.directives);
   modifyDirectives(style.backDirectives);
   m_fontTextureGroup.switchFont(style.font);
+  m_fontTextureGroup.useJapaneseFallback(style.japaneseFallback);
   return style;
 }
 
 void TextPainter::clearTextStyle() {
   m_renderSettings = m_defaultRenderSettings;
   m_fontTextureGroup.switchFont(m_renderSettings.font);
+  m_fontTextureGroup.useJapaneseFallback(m_renderSettings.japaneseFallback);
 }
 
 void TextPainter::addFont(FontPtr const& font, String const& name) {
@@ -332,6 +402,14 @@ void TextPainter::reloadFonts() {
     assets->json("/interface.config:font.defaultFont").toString(),
     assets->json("/interface.config:font.fallbackFont").toString(),
     assets->json("/interface.config:font.emojiFont").toString());
+  m_fontTextureGroup.setJapaneseFallback(assets->json("/interface.config:font").getString("japaneseFallbackFont", ""));
+  ++m_fontGeneration;
+}
+
+uint64_t TextPainter::fontGeneration() {
+  if (m_reloadTracker->pullTriggered())
+    reloadFonts();
+  return m_fontGeneration;
 }
 
 void TextPainter::cleanup(int64_t timeout) {

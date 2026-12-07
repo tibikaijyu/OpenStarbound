@@ -45,6 +45,8 @@ SET (star_core_HEADERS
     StarImageProcessing.hpp
     StarImageScaling.hpp
     StarInputEvent.hpp
+    StarTextBoundaryMap.hpp
+    StarTextComposition.hpp
     StarInterpolation.hpp
     StarRefPtr.hpp
     StarIterator.hpp
@@ -162,6 +164,7 @@ SET (star_core_SOURCES
     StarImageProcessing.cpp
     StarImageScaling.cpp
     StarInputEvent.cpp
+    StarTextBoundaryMap.cpp
     StarJson.cpp
     StarJsonBuilder.cpp
     StarJsonExtra.cpp
@@ -237,6 +240,7 @@ ENDIF ()
 
 CONFIGURE_FILE (StarVersion.cpp.in ${CMAKE_CURRENT_BINARY_DIR}/StarVersion.cpp)
 ADD_LIBRARY (star_core OBJECT ${star_core_SOURCES} ${star_core_HEADERS} ${CMAKE_CURRENT_BINARY_DIR}/StarVersion.cpp)
+TARGET_LINK_LIBRARIES (star_core PRIVATE utf8proc::utf8proc)
 
 IF(STAR_PRECOMPILED_HEADERS)
   TARGET_PRECOMPILE_HEADERS (star_core PUBLIC StarPch.hpp)

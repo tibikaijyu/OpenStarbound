@@ -169,6 +169,8 @@ PanePtr PaneManager::keyboardCapturedPane() const {
     for (auto const& panePair : layerPair.second) {
       if (panePair.first->keyboardCapturer())
         return panePair.first;
+      if (layerPair.first == PaneLayer::ModalWindow)
+        return {};
     }
   }
 
@@ -180,6 +182,8 @@ WidgetPtr PaneManager::keyboardCapturedWidget() const {
     for (auto const& panePair : layerPair.second) {
       if (auto capturer = panePair.first->keyboardCapturer())
         return capturer;
+      if (layerPair.first == PaneLayer::ModalWindow)
+        return {};
     }
   }
 

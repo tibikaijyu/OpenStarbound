@@ -34,6 +34,7 @@ Chat::Chat(UniverseClientPtr client, Json const& baseConfig) : BaseScriptPane(ba
   auto config = baseConfig.get("config");
   m_timeChatLastActive = Time::monotonicMilliseconds();
   m_chatTextStyle = config.get("textStyle");
+  m_chatTextStyle.japaneseFallback = true;
   m_chatTextStyle.lineSpacing = config.get("lineHeight").toFloat();
   m_chatVisTime = config.get("visTime").toFloat();
   m_fadeRate = config.get("fadeRate").toDouble();

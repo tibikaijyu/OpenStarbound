@@ -77,6 +77,7 @@ private:
   void renderReload();
 
   void changeState(MainAppState newState);
+  void syncTextInput(bool updateArea);
   void setError(String const& error);
   void setError(String const& error, std::exception const& e);
 
@@ -107,6 +108,8 @@ private:
   // Valid after applicationInit is called
   MainMixerPtr m_mainMixer;
   GuiContextPtr m_guiContext;
+  std::weak_ptr<Widget> m_textInputWidget;
+  uint64_t m_textInputTarget = 0;
   InputPtr m_input;
   VoicePtr m_voice;
 
@@ -163,6 +166,7 @@ private:
   int64_t m_timeSinceJoin = 0;
 
   ByteArray m_immediateFont;
+  ByteArray m_immediateFallbackFont;
 
   bool m_loggedUGCCheck;
 };

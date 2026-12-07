@@ -80,6 +80,7 @@ Note: Mods that use StarExtensions features often work with OpenStarbound, StarE
 * Player functions for saving/loading, modifying the humanoid identity, manipulating the inventory. [Documentation](https://github.com/OpenStarbound/OpenStarbound/tree/main/doc/lua/openstarbound)
 * Character swapping (rewrite from StarExtensions, currently command-only: `/swap name` case-insensitive, only substring required)
 * Custom user input support with a keybindings menu (rewrite from StarExtensions)
+* Japanese IME input with inline composition for chat and standard text boxes. [日本語入力ガイド](doc/japanese-input.md)
 * Positional Voice Chat that works on completely vanilla servers, uses Opus for crisp, HD audio (rewrite from StarExtensions)
   * Both menus are made available in the options menu in this fork rather than as a chat command.
 * Multiple font support (switch fonts inline with `^font=name;`, **.ttf** and **.woff2** assets are auto-detected)

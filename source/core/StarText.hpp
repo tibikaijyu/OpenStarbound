@@ -17,6 +17,7 @@ struct TextStyle {
   Vec4B shadow = Vec4B::filled(0);
   unsigned fontSize = DefaultFontSize;
   String font = "";
+  bool japaneseFallback = false;
   Directives directives;
   Directives backDirectives;
 

@@ -58,6 +58,18 @@ public:
   int glyphWidth(String::Char c);
   int stringWidth(StringView s, unsigned charLimit = 0);
 
+  struct EntryLineMetrics {
+    int width = 0;
+    int insertionX = 0;
+    int caretX = 0;
+    int selectionStartX = 0;
+    int selectionEndX = 0;
+    int compositionEndX = 0;
+  };
+
+  EntryLineMetrics textEntryLine(StringView body, size_t insertionByte, StringView preedit,
+      size_t caret, size_t selectionStart, size_t selectionEnd, Maybe<Vec2F> drawOrigin = {});
+
     
   typedef function<bool(StringView, unsigned)> WrapTextCallback;
   bool processWrapText(StringView s, unsigned* wrapWidth, WrapTextCallback textFunc);
@@ -76,6 +88,7 @@ public:
   void clearTextStyle();
   void addFont(FontPtr const& font, String const& name);
   void reloadFonts();
+  uint64_t fontGeneration();
 
   void cleanup(int64_t textureTimeout);
   void applyCommands(StringView unsplitCommands);
@@ -101,6 +114,7 @@ private:
 
   String m_nonRenderedCharacters;
   TrackerListenerPtr m_reloadTracker;
+  uint64_t m_fontGeneration = 0;
 };
 
 }

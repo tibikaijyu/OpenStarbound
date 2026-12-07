@@ -14,7 +14,8 @@ TextBoxWidget::TextBoxWidget(String const& startingText, String const& hint, Wid
   m_repeatCode = SpecialRepeatKeyCodes::None;
   m_isPressed = false;
   m_isHover = false;
-  m_cursorOffset = startingText.size();
+  m_boundaries.rebuild(m_text);
+  m_cursorOffset = m_boundaries.size();
   m_hAnchor = HorizontalAnchor::LeftAnchor;
   m_vAnchor = VerticalAnchor::BottomAnchor;
   m_drawBorder = false;
@@ -25,6 +26,7 @@ TextBoxWidget::TextBoxWidget(String const& startingText, String const& hint, Wid
   m_maxWidth = assets->json("/interface.config:textBoxDefaultWidth").toInt();
   auto fontConfig = assets->json("/interface.config:textBoxTextStyle");
   m_textStyle = fontConfig;
+  m_textStyle.japaneseFallback = true;
 
   // Meh, padding is hard-coded here
   setSize({m_maxWidth + 6, m_textStyle.fontSize + 2});
@@ -33,109 +35,121 @@ TextBoxWidget::TextBoxWidget(String const& startingText, String const& hint, Wid
 }
 
 void TextBoxWidget::renderImpl() {
-  float blueRate = 0;
-  if (m_isHover && !m_isPressed)
-    blueRate = 0.2f;
-  else
-    blueRate = 0.0f;
-  
-  float cursorOffset = (float)getCursorDrawOffset() / context()->interfaceScale();
-  Vec2F pos(screenPosition());
-  if (m_hAnchor == HorizontalAnchor::HMidAnchor)
-    pos[0] += size()[0] / 2.0f;
-  else if (m_hAnchor == HorizontalAnchor::RightAnchor)
-    pos[0] += size()[0];
+  float blueRate = m_isHover && !m_isPressed ? 0.2f : 0.0f;
+  auto& line = layout();
+  Vec2F origin = textOrigin(line);
+  float scale = context()->interfaceScale();
+  auto cursor = origin + Vec2F(line.metrics.caretX / scale, 0);
+  auto preedit = visibleComposition();
 
   context()->setTextStyle(m_textStyle);
-  if ((m_maxWidth != -1) && m_overfillMode) {
-    float shift;
-    if (m_hAnchor == HorizontalAnchor::RightAnchor)
-      shift = std::min(0.f, cursorOffset + m_maxWidth);
-    else
-      shift = std::max(0.f, cursorOffset - m_maxWidth);
-    pos[0] -= shift;
-  }
-
-  if (m_text.empty()) {
-    context()->setFontColor(Color::rgba(m_textStyle.color).mix(Color::rgbf(0.3f, 0.3f, 0.3f), 0.8f).mix(Color::rgbf(0.0f, 0.0f, 1.0f), blueRate).toRgba());
+  auto color = Color::rgba(m_textStyle.color).mix(Color::Blue, blueRate);
+  if (line.body.empty() && preedit.empty()) {
+    Vec2F pos(screenPosition());
+    if (m_hAnchor == HorizontalAnchor::HMidAnchor)
+      pos[0] += size()[0] / 2.0f;
+    else if (m_hAnchor == HorizontalAnchor::RightAnchor)
+      pos[0] += size()[0];
+    context()->setFontColor(color.mix(Color::rgbf(0.3f, 0.3f, 0.3f), 0.8f).toRgba());
     context()->renderInterfaceText(m_hint, {pos, m_hAnchor, m_vAnchor});
   } else {
-    context()->setFontColor(Color::rgba(m_textStyle.color).mix(Color::rgbf(0, 0, 1), blueRate).toRgba());
-    if (m_textHidden) {
-      String hiddenText('*', m_text.length());
-      context()->renderInterfaceText(hiddenText, { pos, m_hAnchor, m_vAnchor });
-    } else {
-      String displayText = m_text.replace("\n", "↵").replace("\v", "↵");
-      context()->renderInterfaceText(displayText, { pos, m_hAnchor, m_vAnchor });
+    context()->setFontColor(color.toRgba());
+    auto const& metrics = line.metrics;
+    if (metrics.selectionEndX > metrics.selectionStartX) {
+      auto min = origin + Vec2F(metrics.selectionStartX / scale, 0);
+      context()->drawInterfaceQuad(RectF::withSize(min,
+          {(metrics.selectionEndX - metrics.selectionStartX) / scale, float(m_textStyle.fontSize)}),
+          {57, 91, 139, 230});
     }
+    context()->textPainter()->textEntryLine(line.body, line.insertionByte, preedit,
+        m_composition.caret, m_composition.selectionStart, m_composition.selectionEnd, origin * scale);
+    if (!preedit.empty())
+      context()->drawInterfaceLine(origin + Vec2F(metrics.insertionX / scale, 0),
+          origin + Vec2F(metrics.compositionEndX / scale, 0), color.toRgba(), 1.0f / scale);
   }
   context()->clearTextStyle();
 
   if (hasFocus()) {
-    // render cursor
-    float cc = 0.6f + 0.4f * std::sin((double)Time::monotonicMilliseconds() / 300.0);
-    Color cursorColor = Color::rgbf(cc, cc, cc);
-
+    float cc = preedit.empty() ? 0.6f + 0.4f * std::sin((double)Time::monotonicMilliseconds() / 300.0) : 1.0f;
+    auto cursorColor = Color::rgbf(cc, cc, cc).toRgba();
     float fontSize = m_textStyle.fontSize;
     context()->drawInterfaceLine(
-        pos + Vec2F(cursorOffset, fontSize * m_cursorVert[0]),
-        pos + Vec2F(cursorOffset, fontSize * m_cursorVert[1]),
-        cursorColor.toRgba());
+        cursor + Vec2F(0, fontSize * m_cursorVert[0]),
+        cursor + Vec2F(0, fontSize * m_cursorVert[1]), cursorColor);
     context()->drawInterfaceLine(
-        pos + Vec2F(cursorOffset + fontSize * m_cursorHoriz[0], fontSize * m_cursorVert[0]),
-        pos + Vec2F(cursorOffset + fontSize * m_cursorHoriz[1], fontSize * m_cursorVert[0]),
-        cursorColor.toRgba());
+        cursor + Vec2F(fontSize * m_cursorHoriz[0], fontSize * m_cursorVert[0]),
+        cursor + Vec2F(fontSize * m_cursorHoriz[1], fontSize * m_cursorVert[0]), cursorColor);
   }
 
-  if (m_drawBorder)
-    context()->drawInterfacePolyLines(PolyF(screenBoundRect()), Color(Color::White).toRgba());
+  if (hasFocus() && Time::monotonicMilliseconds() < m_inputErrorUntil) {
+    auto bounds = screenBoundRect();
+    context()->drawInterfaceQuad(RectF(bounds), {40, 14, 14, 230});
+    context()->setFontSize(m_textStyle.fontSize);
+    context()->setFontColor({255, 182, 166, 255});
+    context()->renderInterfaceText(m_inputError, {Vec2F(screenPosition()) + Vec2F(2, 0)});
+    context()->clearTextStyle();
+  } else if (m_drawBorder) {
+    context()->drawInterfacePolyLines(PolyF(screenBoundRect()), Color::White.toRgba());
+  }
 }
 
-int TextBoxWidget::getCursorDrawOffset() const { // horizontal only
-  float scale;
-  context()->setTextStyle(m_textStyle);
-  String displayText = m_textHidden ? String('*', m_text.length()) : m_text.replace("\n", "↵").replace("\v", "↵");
-  if (m_hAnchor == HorizontalAnchor::LeftAnchor) {
-    scale = 1.0;
-  } else if (m_hAnchor == HorizontalAnchor::HMidAnchor) {
-    scale = 0.5;
-  } else if (m_hAnchor == HorizontalAnchor::RightAnchor) {
-    scale = 0.0;
-  } else {
-    throw GuiException("Somehow, the value of m_hAnchor became bad");
-  }
+StringView TextBoxWidget::visibleComposition() const {
+  return m_textHidden ? StringView() : StringView(m_composition.text);
+}
 
-  return (int)std::ceil(context()->stringWidth(displayText) * scale
-                      - context()->stringWidth(displayText.substr(m_cursorOffset, displayText.size())));
+TextBoxWidget::Layout const& TextBoxWidget::layout() const {
+  auto scale = context()->interfaceScale();
+  auto fontGeneration = context()->textPainter()->fontGeneration();
+  if (!m_layout || m_layoutScale != scale || m_layoutFontGeneration != fontGeneration) {
+    Layout line;
+    size_t anchor = m_composition.text.empty() ? size_t(m_cursorOffset) : m_compositionAnchor.value(m_cursorOffset);
+    if (m_textHidden) {
+      line.body = String('*', m_boundaries.size());
+      line.insertionByte = anchor;
+    } else {
+      line.body = m_text.replace("\n", "↵").replace("\v", "↵").replace("\r", "↵");
+      line.insertionByte = line.body.substr(0, anchor).utf8Size();
+    }
+    context()->setTextStyle(m_textStyle);
+    line.metrics = context()->textPainter()->textEntryLine(line.body, line.insertionByte, visibleComposition(),
+        m_composition.caret, m_composition.selectionStart, m_composition.selectionEnd);
+    if (visibleComposition().empty())
+      line.metrics.caretX = line.metrics.insertionX;
+    context()->clearTextStyle();
+    m_layout = std::move(line);
+    m_layoutScale = scale;
+    m_layoutFontGeneration = fontGeneration;
+  }
+  return *m_layout;
+}
+
+Vec2F TextBoxWidget::textOrigin(Layout const& line) const {
+  Vec2F origin(screenPosition());
+  float scale = context()->interfaceScale();
+  auto width = line.metrics.width / scale;
+  if (m_hAnchor == HorizontalAnchor::HMidAnchor)
+    origin[0] += size()[0] / 2.0f - std::floor(line.metrics.width / 2.0f) / scale;
+  else if (m_hAnchor == HorizontalAnchor::RightAnchor)
+    origin[0] += size()[0] - width;
+  if (m_maxWidth != -1 && m_overfillMode && size()[0] > 0) {
+    float left = screenPosition()[0];
+    float right = left + size()[0] - 1.0f / scale;
+    float x = origin[0] + line.metrics.caretX / scale;
+    origin[0] += clamp(x, left, max(left, right)) - x;
+  }
+  return origin;
+}
+
+int TextBoxWidget::getCursorDrawOffset() const {
+  auto& line = layout();
+  return round((textOrigin(line)[0] - screenPosition()[0]) * context()->interfaceScale() + line.metrics.caretX);
 }
 
 void TextBoxWidget::update(float dt) {
   Widget::update(dt);
-  if (m_repeatCode != SpecialRepeatKeyCodes::None) {
-    if (Time::monotonicMilliseconds() >= m_repeatKeyThreshold) {
-      m_repeatKeyThreshold += 50;
-      if (m_repeatCode == SpecialRepeatKeyCodes::Delete) {
-        if (m_cursorOffset < (int)m_text.size())
-          modText(m_text.substr(0, m_cursorOffset) + m_text.substr(m_cursorOffset + 1));
-      } else if (m_repeatCode == SpecialRepeatKeyCodes::Backspace) {
-        if (m_cursorOffset > 0) {
-          if (modText(m_text.substr(0, m_cursorOffset - 1) + m_text.substr(m_cursorOffset)))
-            m_cursorOffset -= 1;
-        }
-      } else if (m_repeatCode == SpecialRepeatKeyCodes::Left) {
-        if (m_cursorOffset > 0) {
-          m_cursorOffset--;
-          if (m_cursorOffset < 0)
-            m_cursorOffset = 0;
-        }
-      } else if (m_repeatCode == SpecialRepeatKeyCodes::Right) {
-        if (m_cursorOffset < (int)m_text.size()) {
-          m_cursorOffset++;
-          if (m_cursorOffset > (int)m_text.size())
-            m_cursorOffset = m_text.size();
-        }
-      }
-    }
+  if (m_repeatCode != SpecialRepeatKeyCodes::None && Time::monotonicMilliseconds() >= m_repeatKeyThreshold) {
+    m_repeatKeyThreshold += 50;
+    editAtCursor(m_repeatCode);
   }
 }
 
@@ -147,11 +161,15 @@ bool TextBoxWidget::setText(String const& text, bool callback, bool moveCursor) 
   if (m_text == text)
     return true;
 
-  if (!newTextValid(text))
+  if (!validationError(text).empty())
     return false;
 
+  clearComposition(true);
   m_text = text;
-  size_t size = m_text.size();
+  m_boundaries.rebuild(m_text);
+  m_layout.reset();
+  m_inputErrorUntil = 0;
+  size_t size = m_boundaries.size();
   if (moveCursor || (size_t)m_cursorOffset > size)
     m_cursorOffset = size;
 
@@ -174,7 +192,8 @@ int const& TextBoxWidget::getCursorPosition() const {
 }
 
 void TextBoxWidget::setCursorPosition(int cursorPosition) {
-  m_cursorOffset = clamp(cursorPosition, 0, (int)m_text.size());
+  m_cursorOffset = clamp(cursorPosition, 0, (int)m_boundaries.size());
+  m_layout.reset();
 }
 
 bool TextBoxWidget::getHidden() const {
@@ -182,7 +201,11 @@ bool TextBoxWidget::getHidden() const {
 }
 
 void TextBoxWidget::setHidden(bool hidden) {
-  m_textHidden = hidden;
+  if (m_textHidden != hidden) {
+    clearComposition(true);
+    m_textHidden = hidden;
+    m_layout.reset();
+  }
 }
 
 String TextBoxWidget::getRegex() {
@@ -203,10 +226,12 @@ void TextBoxWidget::setDirectives(String const& directives) {
 
 void TextBoxWidget::setFontSize(int fontSize) {
   m_textStyle.fontSize = fontSize;
+  m_layout.reset();
 }
 
 void TextBoxWidget::setFont(String const& font) {
   m_textStyle.font = font;
+  m_layout.reset();
 }
 
 void TextBoxWidget::setMaxWidth(int maxWidth) {
@@ -257,6 +282,8 @@ void TextBoxWidget::mouseReturnStillDown() {
 
 void TextBoxWidget::blur() {
   Widget::blur();
+  clearComposition();
+  m_inputErrorUntil = 0;
   if (m_onBlur)
     m_onBlur(this);
   m_repeatCode = SpecialRepeatKeyCodes::None;
@@ -270,7 +297,10 @@ KeyboardCaptureMode TextBoxWidget::keyboardCaptureMode() const {
 
 Maybe<pair<RectI, int>> TextBoxWidget::keyboardCaptureArea() const {
   if (active() && hasFocus()) {
-    return make_pair(screenBoundRect().scaled(context()->interfaceScale()), getCursorDrawOffset());
+    float scale = context()->interfaceScale();
+    auto rect = RectI::withSize({int(round(screenPosition()[0] * scale)) + getCursorDrawOffset(),
+        int(round(screenPosition()[1] * scale))}, {1, max(1, int(round(m_textStyle.fontSize * scale)))});
+    return make_pair(rect, 0);
   }
   return {};
 }
@@ -279,9 +309,29 @@ bool TextBoxWidget::sendEvent(InputEvent const& event) {
   if (!hasFocus())
     return false;
 
+  if (auto editing = event.ptr<TextEditingEvent>()) {
+    if (editing->text.empty() && !editing->windowId) {
+      clearComposition();
+    } else if (editing->text.empty() || !validTextEntry(editing->text, false)) {
+      // The following SDL commit can still belong to the composition that just ended.
+      m_composition.clear();
+      m_repeatCode = SpecialRepeatKeyCodes::None;
+      m_layout.reset();
+    } else {
+      if (m_composition.text.empty())
+        m_compositionAnchor = m_boundaries.ceil(m_cursorOffset);
+      m_composition.set(*editing);
+      m_repeatCode = SpecialRepeatKeyCodes::None;
+      m_layout.reset();
+      m_inputErrorUntil = 0;
+    }
+    return true;
+  }
+
   if (event.is<KeyUpEvent>()) {
     m_repeatCode = SpecialRepeatKeyCodes::None;
-    m_callback(this);
+    if (m_composition.text.empty())
+      m_callback(this);
     return false;
   }
 
@@ -295,6 +345,9 @@ bool TextBoxWidget::sendEvent(InputEvent const& event) {
 
 bool TextBoxWidget::innerSendEvent(InputEvent const& event) {
   if (auto keyDown = event.ptr<KeyDownEvent>()) {
+    if (!m_composition.text.empty())
+      return true;
+    m_compositionAnchor.reset();
     m_repeatKeyThreshold = Time::monotonicMilliseconds() + 300LL;
 
     if (keyDown->key == Key::Escape) {
@@ -306,8 +359,7 @@ bool TextBoxWidget::innerSendEvent(InputEvent const& event) {
     }
     if (keyDown->key == Key::Return || keyDown->key == Key::KeypadEnter) {
       if ((keyDown->mods & (KeyMod::LShift | KeyMod::RShift)) != KeyMod::NoMod) {
-        if (modText(m_text.substr(0, m_cursorOffset) + "\n" + m_text.substr(m_cursorOffset)))
-          m_cursorOffset += 1;
+        insertText("\n", true);
         return true;
       }
       if (m_onEnterKey) {
@@ -341,84 +393,31 @@ bool TextBoxWidget::innerSendEvent(InputEvent const& event) {
       }
       if (keyDown->key == Key::X) {
         context()->setClipboard(m_text);
-        if (modText(""))
-          m_cursorOffset = 0;
+        modText("", 0);
         return true;
       }
       if (keyDown->key == Key::V) {
-        String clipboard = context()->getClipboard();
-        if (modText(m_text.substr(0, m_cursorOffset) + clipboard + m_text.substr(m_cursorOffset)))
-          m_cursorOffset += clipboard.size();
+        insertText(context()->getClipboard(), true);
         return true;
       }
     }
 
-    auto calculateSteps = [&](bool dir) {
-      int steps = 1;
-      if ((keyDown->mods & (KeyMod::LCtrl | KeyMod::RCtrl)) != KeyMod::NoMod || (keyDown->mods & (KeyMod::LAlt | KeyMod::RAlt)) != KeyMod::NoMod) {
-        if (dir) // right
-          steps = m_text.findNextBoundary(m_cursorOffset) - m_cursorOffset;
-        else // left
-          steps = m_cursorOffset - m_text.findNextBoundary(m_cursorOffset, true);
-
-        return steps < 1 ? 1 : steps;
-      }
-      return steps;
-    };
-
-    if (keyDown->key == Key::Backspace) {
-      int steps = calculateSteps(false);
-      m_repeatCode = SpecialRepeatKeyCodes::Backspace;
-      for (int i = 0; i < steps; i++) {
-        if (m_cursorOffset > 0) {
-          if (modText(m_text.substr(0, m_cursorOffset - 1) + m_text.substr(m_cursorOffset)))
-            m_cursorOffset -= 1;
-        }
-      }
-      return true;
+    switch (keyDown->key) {
+      case Key::Backspace: m_repeatCode = SpecialRepeatKeyCodes::Backspace; break;
+      case Key::Delete: m_repeatCode = SpecialRepeatKeyCodes::Delete; break;
+      case Key::Left: m_repeatCode = SpecialRepeatKeyCodes::Left; break;
+      case Key::Right: m_repeatCode = SpecialRepeatKeyCodes::Right; break;
+      case Key::Home: setCursorPosition(0); return true;
+      case Key::End: setCursorPosition(m_boundaries.size()); return true;
+      default: return false;
     }
-    if (keyDown->key == Key::Delete) {
-      int steps = calculateSteps(true);
-      m_repeatCode = SpecialRepeatKeyCodes::Delete;
-      for (int i = 0; i < steps; i++) {
-        if (m_cursorOffset < (int)m_text.size())
-          modText(m_text.substr(0, m_cursorOffset) + m_text.substr(m_cursorOffset + 1));
-      }
-      return true;
-    }
-    if (keyDown->key == Key::Left) {
-      int steps = calculateSteps(false);
-      m_repeatCode = SpecialRepeatKeyCodes::Left;
-      for (int i = 0; i < steps; i++) {
-        m_cursorOffset--;
-        if (m_cursorOffset < 0)
-          m_cursorOffset = 0;
-      }
-      return true;
-    }
-    if (keyDown->key == Key::Right) {
-      int steps = calculateSteps(true);
-      m_repeatCode = SpecialRepeatKeyCodes::Right;
-      for (int i = 0; i < steps; i++) {
-        m_cursorOffset++;
-        if (m_cursorOffset > (int)m_text.size())
-          m_cursorOffset = m_text.size();
-      }
-      return true;
-    }
-    if (keyDown->key == Key::Home) {
-      m_cursorOffset = 0;
-      return true;
-    }
-    if (keyDown->key == Key::End) {
-      m_cursorOffset = m_text.size();
-      return true;
-    }
+    bool byWord = (keyDown->mods & (KeyMod::LCtrl | KeyMod::RCtrl | KeyMod::LAlt | KeyMod::RAlt)) != KeyMod::NoMod;
+    editAtCursor(m_repeatCode, byWord);
+    return true;
   }
 
   if (auto textInput = event.ptr<TextInputEvent>()) {
-    if (modText(m_text.substr(0, m_cursorOffset) + textInput->text + m_text.substr(m_cursorOffset)))
-      m_cursorOffset += textInput->text.size();
+    insertText(textInput->text, false, textInput->compositionCommit);
     return true;
   }
 
@@ -433,23 +432,96 @@ void TextBoxWidget::setTextAlign(HorizontalAnchor hAnchor) {
   m_hAnchor = hAnchor;
 }
 
-bool TextBoxWidget::modText(String const& text) {
-  if (m_text != text && newTextValid(text)) {
-    m_text = text;
-    return true;
-  } else {
-    return false;
+void TextBoxWidget::editAtCursor(SpecialRepeatKeyCodes operation, bool byWord) {
+  size_t caret = m_cursorOffset;
+  auto left = m_boundaries.previous(caret);
+  auto right = m_boundaries.next(caret);
+  if (byWord) {
+    left = min(left, m_boundaries.floor(m_text.findNextBoundary(caret, true)));
+    right = max(right, m_boundaries.ceil(m_text.findNextBoundary(caret)));
+  }
+  switch (operation) {
+    case SpecialRepeatKeyCodes::Left:
+      setCursorPosition(left);
+      break;
+    case SpecialRepeatKeyCodes::Right:
+      setCursorPosition(right);
+      break;
+    case SpecialRepeatKeyCodes::Backspace:
+    case SpecialRepeatKeyCodes::Delete: {
+      auto start = m_boundaries.floor(caret);
+      auto end = m_boundaries.ceil(caret);
+      if (start == end) {
+        if (operation == SpecialRepeatKeyCodes::Backspace)
+          start = left;
+        else
+          end = right;
+      }
+      if (start != end)
+        modText(m_text.substr(0, start) + m_text.substr(end), start);
+      break;
+    }
+    case SpecialRepeatKeyCodes::None:
+      break;
   }
 }
 
-bool TextBoxWidget::newTextValid(String const& text) const {
-  if (!text.regexMatch(m_regex))
-    return false;
-  if ((m_maxWidth != -1) && !m_overfillMode) {
-    context()->setTextStyle(m_textStyle);
-    return context()->stringInterfaceWidth(text) <= m_maxWidth;
+void TextBoxWidget::insertText(String const& text, bool allowLineBreaks, bool compositionCommit) {
+  auto anchor = m_boundaries.ceil(m_cursorOffset);
+  if (compositionCommit || !m_composition.text.empty())
+    anchor = m_compositionAnchor.value(anchor);
+  if (m_compositionAnchor)
+    clearComposition(allowLineBreaks);
+  if (text.empty())
+    return;
+  if (!validTextEntry(text, allowLineBreaks)) {
+    m_inputError = "Invalid text";
+    m_inputErrorUntil = Time::monotonicMilliseconds() + 1500;
+    return;
   }
+  modText(m_text.substr(0, anchor) + text + m_text.substr(anchor), anchor + text.size());
+}
+
+void TextBoxWidget::clearComposition(bool cancelPlatform) {
+  if (m_compositionAnchor) {
+    m_compositionAnchor.reset();
+    m_composition.clear();
+    m_layout.reset();
+    if (cancelPlatform)
+      context()->applicationController()->cancelTextComposition();
+  }
+  m_repeatCode = SpecialRepeatKeyCodes::None;
+}
+
+bool TextBoxWidget::modText(String const& text, size_t caret) {
+  if (m_text == text)
+    return false;
+  auto error = validationError(text);
+  if (!error.empty()) {
+    m_inputError = std::move(error);
+    m_inputErrorUntil = Time::monotonicMilliseconds() + 1500;
+    return false;
+  }
+  m_text = text;
+  m_boundaries.rebuild(m_text);
+  setCursorPosition(m_boundaries.ceil(caret));
+  m_inputErrorUntil = 0;
   return true;
+}
+
+String TextBoxWidget::validationError(String const& text) const {
+  if (!text.isValid() || text.utf8().find('\0') != std::string::npos)
+    return "Invalid text";
+  if (!text.regexMatch(m_regex))
+    return "Text not allowed";
+  if (m_maxWidth != -1 && !m_overfillMode) {
+    context()->setTextStyle(m_textStyle);
+    bool fits = context()->stringInterfaceWidth(text) <= m_maxWidth;
+    context()->clearTextStyle();
+    if (!fits)
+      return "Text too wide";
+  }
+  return {};
 }
 
 }

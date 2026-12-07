@@ -16,6 +16,7 @@
   libogg,
   zlib-ng,
   freetype,
+  utf8proc,
   libpng,
   opus,
   zstd,
@@ -97,6 +98,7 @@ stdenv.mkDerivation {
     libogg
     zlib-ng
     freetype
+    utf8proc
     libpng
     opus
     zstd

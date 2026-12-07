@@ -19,6 +19,7 @@ namespace {
 constexpr char ImGuiText[] = u8"\u6F22";
 constexpr char GameText[] = u8"\u5B57";
 constexpr char NativeText[] = u8"\u65E5\u672C";
+constexpr char PreeditText[] = u8"\u306B\u307B\u3093";
 constexpr int GameAreaX = 36;
 constexpr int GameCaret = 7;
 
@@ -62,6 +63,14 @@ public:
   void processInput(InputEvent const& event) override {
     if (auto text = event.ptr<TextInputEvent>())
       m_received += text->text;
+    else if (auto edit = event.ptr<TextEditingEvent>(); edit && !edit->text.empty())
+      m_receivedPreedit |= edit->text == PreeditText || m_nativeIme;
+    else if (auto key = event.ptr<KeyDownEvent>()) {
+      if (key->key == Key::Return)
+        ++m_returnPresses;
+      else if (key->key == Key::Escape || key->key == Key::KeypadEnter || key->key == Key::Up)
+        ++m_unexpectedPresses;
+    }
   }
 
   void update() override {
@@ -109,12 +118,18 @@ public:
           m_phase = Phase::TypeIntoImGui;
           if (m_nativeIme)
             std::cout << "Native Japanese IME ready for ImGui. Enter nihonn, Space, Return.\n" << std::flush;
-          else
+          else {
+            pushEditing(PreeditText);
+            press(SDL_SCANCODE_ESCAPE);
+            press(SDL_SCANCODE_RETURN);
+            pushEditing("");
             pushText(ImGuiText);
+          }
         }
         break;
       case Phase::TypeIntoImGui:
-        if (std::string_view(m_imguiText.data()) == expectedImGuiText() && check(m_received.empty(), "ImGui text leaked to the game")) {
+        if (std::string_view(m_imguiText.data()) == expectedImGuiText() && check(m_received.empty(), "ImGui text leaked to the game")
+            && check(m_imguiHasFocus, "IME key changed ImGui focus")) {
           if (m_nativeIme)
             std::cout << "ImGui received native commitment: " << m_imguiText.data() << '\n' << std::flush;
           m_handoverTick = m_updates;
@@ -128,17 +143,32 @@ public:
           m_phase = Phase::TypeIntoGame;
           if (m_nativeIme)
             std::cout << "Native Japanese IME ready for the game. Enter nihonn, Space, Return.\n" << std::flush;
-          else
+          else {
+            pushEditing(PreeditText);
+            press(SDL_SCANCODE_UP);
+            press(SDL_SCANCODE_KP_ENTER);
+            auto commitKey = SDL_GetTicksNS();
+            pushEditing("");
             pushText(GameText);
+            press(SDL_SCANCODE_RETURN, commitKey);
+          }
         }
         break;
       case Phase::TypeIntoGame:
         if (m_received == (m_nativeIme ? NativeText : GameText)
-            && check(std::string_view(m_imguiText.data()) == expectedImGuiText(), "Game text leaked to ImGui")) {
+            && check(std::string_view(m_imguiText.data()) == expectedImGuiText(), "Game text leaked to ImGui")
+            && check(m_receivedPreedit, "Game never received editing text")
+            && check(m_returnPresses == 0 && m_unexpectedPresses == 0, "IME keys reached the game's actions")) {
           if (m_nativeIme)
             std::cout << "Game received native commitment: " << m_received << '\n' << std::flush;
-          m_phase = Phase::StopGameText;
+          m_phase = Phase::IndependentReturn;
+          if (!m_nativeIme)
+            press(SDL_SCANCODE_RETURN);
         }
+        break;
+      case Phase::IndependentReturn:
+        if (m_returnPresses == 1)
+          m_phase = Phase::StopGameText;
         break;
       case Phase::StopGameText:
         if (!active) {
@@ -151,7 +181,7 @@ public:
   }
 
 private:
-  enum class Phase { GameBeforeImGui, FocusImGui, TypeIntoImGui, ReturnToGame, TypeIntoGame, StopGameText };
+  enum class Phase { GameBeforeImGui, FocusImGui, TypeIntoImGui, ReturnToGame, TypeIntoGame, IndependentReturn, StopGameText };
 
   bool check(bool condition, char const* message) {
     if (!condition) {
@@ -169,6 +199,29 @@ private:
     event.text.windowID = SDL_GetWindowID(m_window);
     event.text.text = message;
     check(SDL_PushEvent(&event), "SDL refused the fixture text event");
+  }
+
+  void pushEditing(char const* message) {
+    SDL_Event event{};
+    event.type = SDL_EVENT_TEXT_EDITING;
+    event.edit.windowID = SDL_GetWindowID(m_window);
+    event.edit.text = message;
+    event.edit.start = -1;
+    event.edit.length = -1;
+    check(SDL_PushEvent(&event), "SDL refused the fixture editing event");
+  }
+
+  void press(SDL_Scancode scancode, Uint64 timestamp = 0) {
+    SDL_Event event{};
+    event.type = SDL_EVENT_KEY_DOWN;
+    event.key.timestamp = timestamp;
+    event.key.windowID = SDL_GetWindowID(m_window);
+    event.key.scancode = scancode;
+    event.key.key = SDL_GetKeyFromScancode(scancode, SDL_KMOD_NONE, false);
+    check(SDL_PushEvent(&event), "SDL refused the fixture key down");
+    event.type = SDL_EVENT_KEY_UP;
+    event.key.timestamp = 0;
+    check(SDL_PushEvent(&event), "SDL refused the fixture key up");
   }
 
   char const* expectedImGuiText() const { return m_nativeIme ? NativeText : ImGuiText; }
@@ -205,6 +258,9 @@ private:
   unsigned m_handoverTick = 0;
   bool m_requestedFocus = false;
   bool m_imguiHasFocus = false;
+  bool m_receivedPreedit = false;
+  unsigned m_returnPresses = 0;
+  unsigned m_unexpectedPresses = 0;
   String m_received;
   std::array<char, 32> m_imguiText{};
 #ifdef STAR_SYSTEM_WINDOWS

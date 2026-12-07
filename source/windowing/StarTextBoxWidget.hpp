@@ -1,6 +1,7 @@
 #pragma once
 
 #include "StarWidget.hpp"
+#include "StarTextComposition.hpp"
 
 namespace Star {
 
@@ -64,12 +65,32 @@ protected:
   virtual void renderImpl() override;
 
 private:
+  struct Layout {
+    String body;
+    size_t insertionByte;
+    TextPainter::EntryLineMetrics metrics;
+  };
+
   bool innerSendEvent(InputEvent const& event);
-  bool modText(String const& text);
-  bool newTextValid(String const& text) const;
+  void editAtCursor(SpecialRepeatKeyCodes operation, bool byWord = false);
+  void insertText(String const& text, bool allowLineBreaks, bool compositionCommit = false);
+  void clearComposition(bool cancelPlatform = false);
+  bool modText(String const& text, size_t caret);
+  String validationError(String const& text) const;
+  Layout const& layout() const;
+  Vec2F textOrigin(Layout const& layout) const;
+  StringView visibleComposition() const;
 
   bool m_textHidden;
   String m_text;
+  TextBoundaryMap m_boundaries;
+  TextComposition m_composition;
+  Maybe<size_t> m_compositionAnchor;
+  mutable Maybe<Layout> m_layout;
+  mutable float m_layoutScale = 0;
+  mutable uint64_t m_layoutFontGeneration = 0;
+  String m_inputError;
+  int64_t m_inputErrorUntil = 0;
   String m_hint;
   String m_regex;
   HorizontalAnchor m_hAnchor;

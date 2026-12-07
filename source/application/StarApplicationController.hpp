@@ -56,6 +56,8 @@ public:
   virtual void setCursorHardware(bool cursorHardware) = 0;
   virtual bool setCursorImage(const String& id, const ImageConstPtr& image, unsigned scale, const Vec2I& offset) = 0;
   virtual void setAcceptingTextInput(bool acceptingTextInput) = 0;
+  virtual void setTextInputTarget(uint64_t target) = 0;
+  virtual void cancelTextComposition() = 0;
   virtual void setTextArea(Maybe<pair<RectI, int>> area = {}) = 0;
 
 

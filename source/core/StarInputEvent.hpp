@@ -240,6 +240,15 @@ struct KeyUpEvent {
 
 struct TextInputEvent {
   String text;
+  bool compositionCommit = false;
+};
+
+struct TextEditingEvent {
+  String text;
+  int start = -1;
+  int length = -1;
+  uint32_t windowId = 0;
+  uint64_t timestamp = 0;
 };
 
 struct MouseMoveEvent {
@@ -288,7 +297,8 @@ typedef Variant<
     MouseWheelEvent,
     ControllerAxisEvent,
     ControllerButtonDownEvent,
-    ControllerButtonUpEvent>
+    ControllerButtonUpEvent,
+    TextEditingEvent>
     InputEvent;
 
 inline KeyMod operator|(KeyMod a, KeyMod b) {
