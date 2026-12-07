@@ -1,4 +1,5 @@
 #include "StarStatCollection.hpp"
+#include "StarStatusController.hpp"
 
 #include "gtest/gtest.h"
 
@@ -6,6 +7,33 @@ using namespace Star;
 
 bool withinAmount(float value, float target, float amount) {
   return fabs(value - target) <= amount;
+}
+
+TEST(StatTest, ActiveEffectsWithoutAPositiveDurationHaveAFullIndicator) {
+  StatusController status(JsonObject{
+    {"minimumLiquidStatusEffectPercentage", 0.0},
+    {"appliesEnvironmentStatusEffects", false},
+    {"appliesWeatherStatusEffects", false}
+  });
+
+  for (float duration : {0.0f, -1.0f, 10.0f, std::numeric_limits<float>::infinity(),
+      std::numeric_limits<float>::quiet_NaN()}) {
+    SCOPED_TRACE(duration);
+    status.addEphemeralEffect({"burning", duration});
+    auto summary = status.activeUniqueStatusEffectSummary();
+    ASSERT_EQ(summary.size(), 1u);
+    ASSERT_TRUE(summary[0].second);
+    EXPECT_EQ(*summary[0].second, 1.0f);
+    ASSERT_TRUE(status.removeEphemeralEffect("burning"));
+  }
+
+  status.setPersistentEffects("test", {UniqueStatusEffect("burning")});
+  auto summary = status.activeUniqueStatusEffectSummary();
+  ASSERT_EQ(summary.size(), 1u);
+  ASSERT_TRUE(summary[0].second);
+  EXPECT_EQ(*summary[0].second, 1.0f);
+  status.clearPersistentEffects("test");
+  EXPECT_TRUE(status.activeUniqueStatusEffectSummary().empty());
 }
 
 TEST(StatTest, Set) {

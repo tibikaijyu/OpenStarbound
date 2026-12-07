@@ -48,7 +48,7 @@ void StatusPane::renderImpl() {
 
   for (auto const& entry : m_statusIndicators) {
     String image = entry.icon;
-    if (entry.durationPercentage) {
+    if (entry.durationPercentage && *entry.durationPercentage < 1.0f) {
       int imageHeight = imageMetadataDatabase->imageSize(image)[1];
       int yOffset = -(int)(*entry.durationPercentage * imageHeight);
       image += "?" + imageOperationToString(BlendImageOperation{

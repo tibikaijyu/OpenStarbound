@@ -405,7 +405,7 @@ static void processSaturationShift(Image& image, SaturationShiftImageOperation c
 
 // The pixels [x0, x1) x [y0, y1) of an image
 struct PixelRect {
-  long x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+  int64_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
   bool empty() const { return x0 >= x1 || y0 >= y1; }
 };
 
@@ -415,8 +415,8 @@ static void replaceColors(ColorReplaceMap const& replaceMap, Image& image, Pixel
     return;
 
   if ((rect.x1 - rect.x0) * (rect.y1 - rect.y0) < 1024) {
-    for (long y = rect.y0; y < rect.y1; ++y) {
-      for (long x = rect.x0; x < rect.x1; ++x) {
+    for (int64_t y = rect.y0; y < rect.y1; ++y) {
+      for (int64_t x = rect.x0; x < rect.x1; ++x) {
         Vec4B pixel = image.get(x, y);
         if (auto m = replaceMap.maybe(pixel))
           image.set(x, y, *m);
@@ -495,17 +495,17 @@ static PixelRect applyBlend(BlendImageOperation const& op, Image& image, ImageRe
   // A pixel is only changed where one of the blend images lies under it.
   // Everywhere else, the original loop converted the pixel to float and back, which gives the same byte again.
   // Large images blended with a small one (sign tiles) therefore only need the bounding box of the places where a blend image overlaps.
-  long minX = (long)image.width(), minY = (long)image.height(), maxX = 0, maxY = 0;
+  int64_t minX = std::max<int64_t>(0, -int64_t(op.offset[0]));
+  int64_t minY = std::max<int64_t>(0, -int64_t(op.offset[1]));
+  int64_t maxX = 0, maxY = 0;
   for (auto blend : blendImages) {
-    minX = std::min(minX, std::max(0L, -(long)op.offset[0]));
-    minY = std::min(minY, std::max(0L, -(long)op.offset[1]));
-    maxX = std::max(maxX, std::min((long)image.width(), (long)blend->width() - op.offset[0]));
-    maxY = std::max(maxY, std::min((long)image.height(), (long)blend->height() - op.offset[1]));
+    maxX = std::max(maxX, std::min<int64_t>(image.width(), int64_t(blend->width()) - op.offset[0]));
+    maxY = std::max(maxY, std::min<int64_t>(image.height(), int64_t(blend->height()) - op.offset[1]));
   }
 
-  for (long y = minY; y < maxY; ++y) {
-    for (long x = minX; x < maxX; ++x) {
-      Vec2U pos = Vec2U(Vec2I(x, y) + op.offset);
+  for (int64_t y = minY; y < maxY; ++y) {
+    for (int64_t x = minX; x < maxX; ++x) {
+      Vec2U pos(x + op.offset[0], y + op.offset[1]);
       Vec4B pixel = image.get(x, y);
       Vec4F fpixel = Color::v4bToFloat(pixel);
       for (auto blend : blendImages) {

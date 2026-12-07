@@ -12,7 +12,19 @@
 #include "StarStatusEffectEntity.hpp"
 #include "StarLiquidsDatabase.hpp"
 
+#include <cmath>
+#include <limits>
+
 namespace Star {
+
+namespace {
+constexpr float DurationNetStep = 0.01f;
+constexpr float NoDurationOnWire = -1.0f;
+constexpr float InfiniteDurationOnWire = -2.0f;
+// Leave headroom when the fixed-point field rounds to a signed 64-bit integer.
+constexpr float DurationNetLimit = float(uint64_t(1) << 62) * DurationNetStep;
+
+}
 
 StatusController::StatusController(Json const& config) : m_statCollection(config) {
   m_parentEntity = nullptr;
@@ -345,10 +357,12 @@ void StatusController::setAppliesEnvironmentStatusEffects(bool appliesEnvironmen
 ActiveUniqueStatusEffectSummary StatusController::activeUniqueStatusEffectSummary() const {
   ActiveUniqueStatusEffectSummary summary;
   for (auto const& metadata : m_uniqueEffectMetadata.netElements()) {
-    if (metadata->duration)
-      summary.append({metadata->effect, *metadata->duration / metadata->maxDuration.get()});
-    else
-      summary.append({metadata->effect, 1.0f});
+    float durationPercentage = 1.0f;
+    float maxDuration = metadata->maxDuration.get();
+    // Mods can use math.huge for a removable effect with no countdown.
+    if (metadata->duration && maxDuration > 0.0f && std::isfinite(maxDuration) && std::isfinite(*metadata->duration))
+      durationPercentage = clamp(*metadata->duration / maxDuration, 0.0f, 1.0f);
+    summary.append({metadata->effect, durationPercentage});
   }
   return summary;
 }
@@ -674,7 +688,7 @@ StatusController::UniqueEffectMetadata::UniqueEffectMetadata() {
   addNetElement(&durationNetState);
   addNetElement(&maxDuration);
   addNetElement(&sourceEntityId);
-  durationNetState.setFixedPointBase(0.01f);
+  durationNetState.setFixedPointBase(DurationNetStep);
   durationNetState.setInterpolator(lerp<float, float>);
 }
 
@@ -687,11 +701,22 @@ StatusController::UniqueEffectMetadata::UniqueEffectMetadata(UniqueStatusEffect 
 }
 
 void StatusController::UniqueEffectMetadata::netElementsNeedLoad(bool) {
-  duration = durationNetState.get() >= 0.0f ? Maybe<float>(durationNetState.get()) : Maybe<float>();
+  float value = durationNetState.get();
+  if (value <= InfiniteDurationOnWire)
+    duration = std::numeric_limits<float>::infinity();
+  else
+    duration = value >= 0.0f ? Maybe<float>(value) : Maybe<float>();
 }
 
 void StatusController::UniqueEffectMetadata::netElementsNeedStore() {
-  durationNetState.set(duration ? *duration : -1.0f);
+  float value = NoDurationOnWire;
+  if (duration) {
+    if (*duration == std::numeric_limits<float>::infinity())
+      value = InfiniteDurationOnWire;
+    else if (*duration >= 0.0f)
+      value = min(*duration, DurationNetLimit);
+  }
+  durationNetState.set(value);
 }
 
 void StatusController::updateAnimators(float dt) {

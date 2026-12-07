@@ -537,6 +537,13 @@ SET (star_game_SOURCES
 
 ADD_LIBRARY (star_game OBJECT ${star_game_SOURCES} ${star_game_HEADERS})
 
+# Lua mods use infinity for removable status effects without a timer.
+IF(STAR_COMPILER_CLANG OR STAR_COMPILER_GNU)
+  SET_SOURCE_FILES_PROPERTIES(StarStatusController.cpp PROPERTIES
+    COMPILE_OPTIONS "-fno-fast-math"
+    SKIP_PRECOMPILE_HEADERS ON)
+ENDIF()
+
 IF(STAR_PRECOMPILED_HEADERS)
   TARGET_PRECOMPILE_HEADERS (star_game REUSE_FROM star_core)
 ENDIF()
