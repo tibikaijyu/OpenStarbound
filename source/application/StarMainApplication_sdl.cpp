@@ -840,10 +840,7 @@ public:
   }
 
   ~SdlPlatform() {
-
-    if (m_sdlAudioOutputStream)
-      SDL_CloseAudioDevice(SDL_GetAudioStreamDevice(m_sdlAudioOutputStream));
-
+    closeAudioOutputDevice();
     closeAudioInputDevice();
 
     m_renderer.reset();
@@ -1139,6 +1136,7 @@ public:
         if (interrupted)
           Logger::info("Application: Interrupt caught");
         if (m_quitRequested || interrupted) {
+          closeAudioOutputDevice();
           Logger::info("Application: quitting...");
           break;
         }
@@ -1157,6 +1155,7 @@ public:
         }
       }
     } catch (std::exception const& e) {
+      closeAudioOutputDevice();
       Logger::error("Application: exception thrown!");
       fatalException(e, true);
     }
@@ -1170,7 +1169,6 @@ public:
     if (!PerformanceTelemetry::finish())
       Logger::warn("Performance telemetry could not write its output");
 
-    SDL_CloseAudioDevice(SDL_GetAudioStreamDevice(m_sdlAudioOutputStream));
     m_SdlControllers.clear();
 
     SDL_SetCursor(NULL);
@@ -1180,6 +1178,18 @@ public:
   }
 
 private:
+  void closeAudioOutputDevice() {
+    if (auto* stream = std::exchange(m_sdlAudioOutputStream, nullptr)) {
+      SDL_DestroyAudioStream(stream);
+      Logger::info("Application: Closed audio output stream");
+    }
+  }
+
+  void requestQuit() {
+    m_quitRequested = true;
+    closeAudioOutputDevice();
+  }
+
   struct Controller : public ApplicationController {
     Controller(SdlPlatform* parent)
       : parent(parent) {}
@@ -1405,13 +1415,15 @@ private:
 
     AudioFormat enableAudio() override {
       parent->m_audioEnabled = true;
-      SDL_ResumeAudioDevice(SDL_GetAudioStreamDevice(parent->m_sdlAudioOutputStream));
+      if (parent->m_sdlAudioOutputStream)
+        SDL_ResumeAudioStreamDevice(parent->m_sdlAudioOutputStream);
       return AudioFormat{44100, 2};
     }
 
     void disableAudio() override {
       parent->m_audioEnabled = false;
-      SDL_PauseAudioDevice(SDL_GetAudioStreamDevice(parent->m_sdlAudioOutputStream));
+      if (parent->m_sdlAudioOutputStream)
+        SDL_PauseAudioStreamDevice(parent->m_sdlAudioOutputStream);
     }
 
     bool openAudioInputDevice(uint32_t deviceId, int freq, int channels, AudioCallback callback) override {
@@ -1459,7 +1471,7 @@ private:
     }
 
     void quit() override {
-      parent->m_quitRequested = true;
+      parent->requestQuit();
     }
 
     SdlPlatform* parent;
@@ -1763,7 +1775,7 @@ private:
           m_SdlControllers.erase(event.gdevice.which);
         }
       } else if (event.type == SDL_EVENT_QUIT) {
-        m_quitRequested = true;
+        requestQuit();
         starEvent.reset();
       }
 
